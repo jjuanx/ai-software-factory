@@ -1155,10 +1155,19 @@ function sendSse(res, event, data) {
 
 function summarizeToolInput(input) {
   if (!input || typeof input !== 'object') return '';
-  if (input.file_path) return `(${input.file_path})`;
-  if (input.path) return `(${input.path})`;
-  if (input.command) return `(${String(input.command).slice(0, 80)})`;
-  if (input.pattern) return `(${input.pattern})`;
+  const target =
+    input.file_path ||
+    input.path ||
+    input.TargetFile ||
+    input.AbsolutePath ||
+    input.DirectoryPath ||
+    input.SearchPath ||
+    input.Path;
+  if (target) return `(${target})`;
+  const cmd = input.command || input.CommandLine;
+  if (cmd) return `(${String(cmd).slice(0, 80)})`;
+  const pat = input.pattern || input.Query || input.Pattern;
+  if (pat) return `(${pat})`;
   return '';
 }
 
@@ -1226,6 +1235,47 @@ function handleClaudeStreamLine(line, state, run) {
   }
 }
 
+function handleAgyStreamLine(line, state, run) {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  try {
+    const obj = JSON.parse(trimmed);
+    if (obj.event === 'step_update' && obj.step_update) {
+      const su = obj.step_update;
+      if (su.step_type === 'agent_response' && su.text_delta) {
+        state.emittedAssistantText = true;
+        appendRunChunk(run, 'assistant', su.text_delta);
+        return;
+      }
+      if (su.step_type === 'tool' && su.state === 'ACTIVE') {
+        const toolName = su.tool_name || (su.tool_info && su.tool_info.name) || 'tool';
+        const detail = summarizeToolInput(su.tool_info && su.tool_info.parameters);
+        appendRunChunk(run, 'log', `[Tool] ${toolName} ${detail}\n`);
+        return;
+      }
+      return;
+    }
+    if (obj.event === 'result' && obj.result) {
+      if (!state.emittedAssistantText && obj.result.response) {
+        state.emittedAssistantText = true;
+        appendRunChunk(run, 'assistant', String(obj.result.response));
+      }
+      if (typeof obj.result.duration_seconds === 'number') {
+        appendRunChunk(run, 'log', `\n[Gemini finalizado en ${obj.result.duration_seconds.toFixed(1)}s]\n`);
+      }
+      if (obj.result.status && obj.result.status !== 'SUCCESS' && obj.result.error) {
+        appendRunChunk(run, 'log', `\n[Error Gemini] ${obj.result.error}\n`);
+      }
+      return;
+    }
+    if (obj.event === 'init' && obj.init) {
+      appendRunChunk(run, 'log', `[System] agy (${obj.init.permission_mode || 'active'})\n`);
+    }
+  } catch {
+    appendRunChunk(run, 'log', `${line}\n`);
+  }
+}
+
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'max']);
 
 function normalizeEffortParam(raw) {
@@ -1249,7 +1299,7 @@ function buildGeminiPhaseCommand(promptFileName, userText, attachPaths, env, eff
   const fullPrompt = `${basePrompt}${userSection}${attachBlock}\n`;
 
   if (commandExists('agy', env)) {
-    const args = [];
+    const args = ['--dangerously-skip-permissions', '--output-format', 'stream-json'];
     if (agyMode) {
       args.push('--mode', agyMode);
     }
@@ -1258,10 +1308,10 @@ function buildGeminiPhaseCommand(promptFileName, userText, attachPaths, env, eff
     }
     if (IS_WIN || Buffer.byteLength(fullPrompt, 'utf8') > 150000) {
       args.push('-p');
-      return { cmd: 'agy', args, stdinPayload: fullPrompt };
+      return { cmd: 'agy', args, stdinPayload: fullPrompt, streamFormat: 'agy' };
     }
     args.push('-p', fullPrompt);
-    return { cmd: 'agy', args, stdinPayload: null };
+    return { cmd: 'agy', args, stdinPayload: null, streamFormat: 'agy' };
   }
   if (commandExists('gemini', env)) {
     const depthPrefix = effort ? `Nivel de esfuerzo solicitado: ${effort}.\n\n` : '';
@@ -1302,10 +1352,10 @@ function buildClaudePhaseCommand(model, promptFileName, userPrompt, env, effort,
   args.push('--append-system-prompt', sysPrompt);
 
   if (IS_WIN || Buffer.byteLength(userPrompt, 'utf8') > 30000) {
-    return { cmd: 'claude', args, stdinPayload: userPrompt, isClaudeStream: true };
+    return { cmd: 'claude', args, stdinPayload: userPrompt, streamFormat: 'claude' };
   }
   args.push(userPrompt);
-  return { cmd: 'claude', args, stdinPayload: null, isClaudeStream: true };
+  return { cmd: 'claude', args, stdinPayload: null, streamFormat: 'claude' };
 }
 
 app.get('/api/runs', (_req, res) => {
@@ -1350,7 +1400,7 @@ app.get('/api/runs/:runId/stream', (req, res) => {
   }
 
   run.subscribers.add(res);
-  req.on('close', () => {
+  res.on('close', () => {
     run.subscribers.delete(res);
   });
 });
@@ -1400,7 +1450,7 @@ app.post('/api/run', (req, res) => {
   let cmd = '';
   let args = [];
   let stdinPayload = null;
-  let isClaudeStream = false;
+  let streamFormat = 'raw';
 
   const specPath = path.join(workspaceDir, 'docs', 'factory', 'spec.md');
   const specText = readOptionalFile(specPath);
@@ -1418,10 +1468,10 @@ app.post('/api/run', (req, res) => {
         return res.status(400).json({ error: 'Describe la idea inicial para ejecutar Discovery.' });
       }
       if (resolvedAgent === 'gemini') {
-        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('discover-gemini.md', prompt, attachPaths, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'raw' } = buildGeminiPhaseCommand('discover-gemini.md', prompt, attachPaths, env, effort));
       } else {
         const userPrompt = `Explora el repositorio, guarda docs/factory/intent.md y formula 4-6 preguntas técnicas críticas sobre la siguiente idea:\n\n${String(prompt).trim()}${attachNote}`;
-        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'discover-gemini.md', userPrompt, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'claude' } = buildClaudePhaseCommand(resolvedAgent, 'discover-gemini.md', userPrompt, env, effort));
       }
     } else if (mode === 'spec') {
       const intentExists = Boolean(readOptionalFile(path.join(workspaceDir, 'docs', 'factory', 'intent.md')).trim());
@@ -1429,40 +1479,40 @@ app.post('/api/run', (req, res) => {
         return res.status(400).json({ error: 'Escribe una descripción o ejecuta Discover antes de generar la spec.' });
       }
       if (resolvedAgent === 'gemini') {
-        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('triage-gemini.md', prompt, attachPaths, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'raw' } = buildGeminiPhaseCommand('triage-gemini.md', prompt, attachPaths, env, effort));
       } else {
         const userPrompt = `Analiza el repositorio y docs/factory/intent.md (si existe) para escribir únicamente docs/factory/intent.md y docs/factory/spec.md sin modificar código fuente.${attachNote}${extraNote}`;
-        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'triage-gemini.md', userPrompt, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'claude' } = buildClaudePhaseCommand(resolvedAgent, 'triage-gemini.md', userPrompt, env, effort));
       }
     } else if (mode === 'plan') {
       if (!specExists) {
         return res.status(400).json({ error: 'docs/factory/spec.md está vacío o no existe. Ejecuta primero la fase Spec.' });
       }
       if (resolvedAgent === 'gemini') {
-        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('plan-atomic.md', prompt, attachPaths, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'raw' } = buildGeminiPhaseCommand('plan-atomic.md', prompt, attachPaths, env, effort));
       } else {
         const userPrompt = `Lee docs/factory/spec.md y genera docs/factory/plan.md en tareas atómicas numeradas.${attachNote}${extraNote}`;
-        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'plan-atomic.md', userPrompt, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'claude' } = buildClaudePhaseCommand(resolvedAgent, 'plan-atomic.md', userPrompt, env, effort));
       }
     } else if (mode === 'test-gen') {
       if (!specExists) {
         return res.status(400).json({ error: 'docs/factory/spec.md está vacío o no existe. Ejecuta primero la fase Spec.' });
       }
       if (resolvedAgent === 'gemini') {
-        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('testgen-gemini.md', prompt, attachPaths, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'raw' } = buildGeminiPhaseCommand('testgen-gemini.md', prompt, attachPaths, env, effort));
       } else {
         const userPrompt = `Lee docs/factory/spec.md y docs/factory/plan.md. Genera únicamente los tests TDD en rojo y verifica que el runner los ejecuta sin errores de sintaxis.${attachNote}${extraNote}`;
-        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'testgen-gemini.md', userPrompt, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'claude' } = buildClaudePhaseCommand(resolvedAgent, 'testgen-gemini.md', userPrompt, env, effort));
       }
     } else if (mode === 'qa') {
       if (!specExists) {
         return res.status(400).json({ error: 'docs/factory/spec.md está vacío o no existe. Ejecuta primero las fases previas.' });
       }
       if (resolvedAgent === 'gemini') {
-        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('qa-gemini.md', prompt, attachPaths, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'raw' } = buildGeminiPhaseCommand('qa-gemini.md', prompt, attachPaths, env, effort));
       } else {
         const userPrompt = `Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.${attachNote}${extraNote}`;
-        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'qa-gemini.md', userPrompt, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'claude' } = buildClaudePhaseCommand(resolvedAgent, 'qa-gemini.md', userPrompt, env, effort));
       }
     } else if (mode === 'build' || mode === 'build-pro') {
       if (!specExists) {
@@ -1475,10 +1525,10 @@ app.post('/api/run', (req, res) => {
         const geminiUserText = String(prompt).trim()
           ? `${taskDirective}\n\nInstrucciones adicionales del usuario:\n${String(prompt).trim()}`
           : taskDirective;
-        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('build-claude.md', geminiUserText, attachPaths, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'raw' } = buildGeminiPhaseCommand('build-claude.md', geminiUserText, attachPaths, env, effort));
       } else {
         const userPrompt = `${taskDirective}${attachNote}${extraNote}`;
-        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'build-claude.md', userPrompt, env, effort));
+        ({ cmd, args, stdinPayload, streamFormat = 'claude' } = buildClaudePhaseCommand(resolvedAgent, 'build-claude.md', userPrompt, env, effort));
       }
     } else if (mode === 'audit') {
       if (!specExists) {
@@ -1493,10 +1543,10 @@ app.post('/api/run', (req, res) => {
       }
       const diffPayload = `## docs/factory/spec.md\n\`\`\`markdown\n${specText}\n\`\`\`\n\n---\n\n## Git Diff Completo\n\`\`\`diff\n${gitData.gitDiff}\n\`\`\`${attachNote}${extraNote}\n`;
       if (resolvedAgent === 'gemini') {
-        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('audit-gemini.md', diffPayload, attachPaths, env, effort, 'plan'));
+        ({ cmd, args, stdinPayload, streamFormat = 'raw' } = buildGeminiPhaseCommand('audit-gemini.md', diffPayload, attachPaths, env, effort, 'plan'));
       } else {
         const userPrompt = `Audita estrictamente el siguiente Git Diff contra docs/factory/spec.md sin modificar ningún archivo:\n\n${diffPayload}`;
-        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'audit-gemini.md', userPrompt, env, effort, { readOnly: true }));
+        ({ cmd, args, stdinPayload, streamFormat = 'claude' } = buildClaudePhaseCommand(resolvedAgent, 'audit-gemini.md', userPrompt, env, effort, { readOnly: true }));
       }
     }
   } catch (err) {
@@ -1558,12 +1608,13 @@ app.post('/api/run', (req, res) => {
 
   child.stdout.on('data', (chunk) => {
     const text = chunk.toString('utf8');
-    if (isClaudeStream) {
+    if (streamFormat === 'claude' || streamFormat === 'agy') {
       streamState.lineBuffer += text;
       const lines = streamState.lineBuffer.split('\n');
       streamState.lineBuffer = lines.pop() || '';
+      const handler = streamFormat === 'claude' ? handleClaudeStreamLine : handleAgyStreamLine;
       for (const line of lines) {
-        handleClaudeStreamLine(line, streamState, runRecord);
+        handler(line, streamState, runRecord);
       }
     } else {
       appendRunChunk(runRecord, 'assistant', text);
@@ -1587,8 +1638,9 @@ app.post('/api/run', (req, res) => {
   });
 
   child.on('close', (code, signal) => {
-    if (isClaudeStream && streamState.lineBuffer.trim()) {
-      handleClaudeStreamLine(streamState.lineBuffer, streamState, runRecord);
+    if ((streamFormat === 'claude' || streamFormat === 'agy') && streamState.lineBuffer.trim()) {
+      const handler = streamFormat === 'claude' ? handleClaudeStreamLine : handleAgyStreamLine;
+      handler(streamState.lineBuffer, streamState, runRecord);
     }
     runRecord.exitCode = code;
     runRecord.signal = signal;
@@ -1604,8 +1656,8 @@ app.post('/api/run', (req, res) => {
   });
 
   // Closing/refreshing the browser tab or switching workspace ONLY detaches the SSE viewer;
-  // the agent continues running safely in the background until finished or explicitly stopped.
-  req.on('close', () => {
+  // use res.on('close') because req.on('close') fires as soon as POST JSON body parsing ends in Node 18+.
+  res.on('close', () => {
     runRecord.subscribers.delete(res);
   });
 });

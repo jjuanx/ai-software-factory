@@ -204,7 +204,7 @@ function requirePrompt(name) {
 
 function invokeGeminiPrint(mode, promptText) {
   if (commandExists('agy')) {
-    const args = [];
+    const args = ['--dangerously-skip-permissions'];
     if (mode) args.push('--mode', mode);
     if (EFFORT) args.push('--effort', EFFORT);
     if (Buffer.byteLength(promptText, 'utf8') > 150000 || IS_WIN) {
