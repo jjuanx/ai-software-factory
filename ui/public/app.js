@@ -25,9 +25,35 @@
 
   const PIPELINE_ORDER = ['discover', 'spec', 'plan', 'test-gen', 'build', 'qa', 'audit'];
   const TAB_ORDER = ['intent', 'spec', 'plan', 'qa', 'diff', 'attachments'];
-  const MULTI_ENGINE_MODES = new Set(['plan', 'build', 'qa']);
+  const MULTI_ENGINE_MODES = new Set(['discover', 'spec', 'plan', 'test-gen', 'build', 'qa', 'audit']);
+  const DEFAULT_PHASE_AGENTS = {
+    discover: 'gemini',
+    spec: 'opus',
+    plan: 'gemini',
+    'test-gen': 'gemini',
+    build: 'gemini',
+    qa: 'gemini',
+    audit: 'opus',
+  };
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i;
   const LONG_PASTE_LINE_THRESHOLD = 150;
+
+  function loadSavedPhaseAgents() {
+    try {
+      const raw = JSON.parse(localStorage.getItem('ai-factory:phase-agents') || '{}');
+      return { ...DEFAULT_PHASE_AGENTS, ...(raw && typeof raw === 'object' ? raw : {}) };
+    } catch {
+      return { ...DEFAULT_PHASE_AGENTS };
+    }
+  }
+
+  function savePhaseAgents(map) {
+    try {
+      localStorage.setItem('ai-factory:phase-agents', JSON.stringify(map));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
 
   const state = {
     theme: localStorage.getItem('ai-factory:theme') || 'dark',
@@ -35,6 +61,9 @@
     workspaces: [],
     basePaths: [],
     gitInfo: null,
+    worktrees: [],
+    activeRunsByWorkspace: new Map(),
+    runsPollTimerId: null,
     pendingAttachments: [],
     currentRunId: null,
     abortController: null,
@@ -44,13 +73,10 @@
     artifactViews: { intent: 'preview', spec: 'preview', qa: 'preview', plan: 'checklist' },
     lastArtifacts: null,
     effort: 'medium',
-    phaseAgents: {
-      plan: 'gemini',
-      build: 'sonnet',
-      qa: 'gemini',
-    },
+    phaseAgents: loadSavedPhaseAgents(),
     pendingLongPasteText: null,
     afterBranchCreatedCallback: null,
+    afterWorktreeCreatedCallback: null,
   };
 
   const el = {
@@ -62,6 +88,8 @@
     gitBranchBadge: document.getElementById('gitBranchBadge'),
     gitBranchText: document.getElementById('gitBranchText'),
     btnNewBranch: document.getElementById('btnNewBranch'),
+    btnWorktrees: document.getElementById('btnWorktrees'),
+    btnWorktreesLabel: document.getElementById('btnWorktreesLabel'),
     headerEngineChip: document.getElementById('headerEngineChip'),
     headerEngineIcon: document.getElementById('headerEngineIcon'),
     headerEngineLabel: document.getElementById('headerEngineLabel'),
@@ -122,6 +150,10 @@
     modalNewProject: document.getElementById('modalNewProject'),
     modalNewBranch: document.getElementById('modalNewBranch'),
     modalConfirmProtected: document.getElementById('modalConfirmProtected'),
+    modalWorktrees: document.getElementById('modalWorktrees'),
+    worktreeList: document.getElementById('worktreeList'),
+    formNewWorktree: document.getElementById('formNewWorktree'),
+    newWorktreeInput: document.getElementById('newWorktreeInput'),
     formOpenFolder: document.getElementById('formOpenFolder'),
     formNewProject: document.getElementById('formNewProject'),
     formNewBranch: document.getElementById('formNewBranch'),
@@ -139,6 +171,7 @@
     btnProtectedCancel: document.getElementById('btnProtectedCancel'),
     btnProtectedRunAnyway: document.getElementById('btnProtectedRunAnyway'),
     btnProtectedCreateBranch: document.getElementById('btnProtectedCreateBranch'),
+    btnProtectedCreateWorktree: document.getElementById('btnProtectedCreateWorktree'),
     toast: document.getElementById('toast'),
   };
 
@@ -157,7 +190,7 @@
   function getActiveAgentForMode(mode) {
     if (mode === 'build-pro') return 'opus';
     if (MULTI_ENGINE_MODES.has(mode)) {
-      return state.phaseAgents[mode] || (mode === 'build' ? 'sonnet' : 'gemini');
+      return state.phaseAgents[mode] || DEFAULT_PHASE_AGENTS[mode] || 'gemini';
     }
     return 'gemini';
   }
@@ -571,6 +604,7 @@
     if (!state.activeWorkspace || !info || !info.isGit || !info.branch) {
       el.gitBranchBadge.classList.add('hidden');
       el.btnNewBranch.classList.add('hidden');
+      el.btnWorktrees.classList.add('hidden');
       return;
     }
 
@@ -582,6 +616,110 @@
       : `Rama Git activa: ${info.branch} (clic para crear nueva rama)`;
 
     el.btnNewBranch.classList.toggle('hidden', !info.isProtected);
+    el.btnWorktrees.classList.remove('hidden');
+    const wtCount = Array.isArray(state.worktrees) ? state.worktrees.length : 0;
+    el.btnWorktreesLabel.textContent = wtCount > 1 ? `Worktrees (${wtCount})` : 'Worktrees';
+  }
+
+  async function refreshWorktrees() {
+    if (!state.activeWorkspace) {
+      state.worktrees = [];
+      renderGitBranchUI();
+      return [];
+    }
+    try {
+      const data = await apiJson(`/api/git/worktrees?workspace=${encodeURIComponent(state.activeWorkspace)}`);
+      state.worktrees = data.isGit && Array.isArray(data.worktrees) ? data.worktrees : [];
+      renderGitBranchUI();
+      if (!el.modalWorktrees.classList.contains('hidden')) {
+        renderWorktreesModalList();
+      }
+      return state.worktrees;
+    } catch {
+      state.worktrees = [];
+      return [];
+    }
+  }
+
+  function renderWorktreesModalList() {
+    el.worktreeList.innerHTML = '';
+    if (!state.worktrees || state.worktrees.length === 0) {
+      el.worktreeList.innerHTML = '<div class="empty-hint">Este workspace no es un repositorio Git.</div>';
+      return;
+    }
+
+    for (const wt of state.worktrees) {
+      const row = document.createElement('div');
+      row.className = `worktree-row ${wt.isCurrent ? 'is-current' : ''}`;
+      const branchLabel = wt.branch || (wt.detached ? `HEAD (${(wt.head || '').slice(0, 7)})` : 'sin rama');
+      const liveRun = state.activeRunsByWorkspace.get(wt.path) || wt.activeRun;
+
+      row.innerHTML = `
+        <div class="worktree-row-info">
+          <div class="worktree-row-top">
+            <span class="worktree-branch">${escapeHtml(branchLabel)}</span>
+            ${wt.isMain ? '<span class="badge">main</span>' : '<span class="badge worktree">worktree</span>'}
+            ${wt.isCurrent ? '<span class="badge factory">activo</span>' : ''}
+            ${liveRun ? `<span class="badge running"><span class="badge-pulse-dot"></span>${escapeHtml(liveRun.mode)}</span>` : ''}
+          </div>
+          <div class="worktree-path" title="${escapeHtml(wt.path)}">${escapeHtml(wt.path)}</div>
+        </div>
+        <div class="worktree-row-actions">
+          ${wt.isCurrent ? '' : '<button type="button" class="btn btn-secondary btn-xs" data-wt-open>Abrir</button>'}
+          ${wt.isMain ? '' : '<button type="button" class="btn btn-ghost btn-xs" data-wt-remove>Eliminar</button>'}
+        </div>
+      `;
+
+      const openBtn = row.querySelector('[data-wt-open]');
+      if (openBtn) {
+        openBtn.addEventListener('click', async () => {
+          el.modalWorktrees.classList.add('hidden');
+          await selectWorkspace(wt.path);
+        });
+      }
+
+      const rmBtn = row.querySelector('[data-wt-remove]');
+      if (rmBtn) {
+        rmBtn.addEventListener('click', async () => {
+          rmBtn.disabled = true;
+          try {
+            const res = await apiJson('/api/git/worktrees/remove', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ workspace: state.activeWorkspace, worktreePath: wt.path }),
+            });
+            state.worktrees = res.worktrees || [];
+            state.workspaces = (res.state && res.state.workspaces) || state.workspaces;
+            renderWorktreesModalList();
+            renderWorkspaces();
+            renderGitBranchUI();
+            showToast(`Worktree eliminado: ${wt.name}`);
+            if (wt.isCurrent && res.fallbackWorkspace) {
+              el.modalWorktrees.classList.add('hidden');
+              await selectWorkspace(res.fallbackWorkspace);
+            }
+          } catch (err) {
+            showToast(err.message);
+            rmBtn.disabled = false;
+          }
+        });
+      }
+
+      el.worktreeList.appendChild(row);
+    }
+  }
+
+  async function openWorktreesModal(afterCreatedCallback = null) {
+    if (!state.activeWorkspace) {
+      showToast('Selecciona un workspace primero.');
+      return;
+    }
+    state.afterWorktreeCreatedCallback = typeof afterCreatedCallback === 'function' ? afterCreatedCallback : null;
+    el.modalWorktrees.classList.remove('hidden');
+    el.worktreeList.innerHTML = '<div class="empty-hint">Cargando worktrees…</div>';
+    await refreshWorktrees();
+    renderWorktreesModalList();
+    requestAnimationFrame(() => el.newWorktreeInput.focus());
   }
 
   async function refreshGitBranch() {
@@ -639,6 +777,7 @@
         el.modalConfirmProtected.classList.add('hidden');
         el.btnProtectedRunAnyway.removeEventListener('click', onProceed);
         el.btnProtectedCreateBranch.removeEventListener('click', onCreate);
+        el.btnProtectedCreateWorktree.removeEventListener('click', onCreateWorktree);
         el.btnProtectedCancel.removeEventListener('click', onCancel);
         el.btnProtectedClose.removeEventListener('click', onCancel);
         document.removeEventListener('keydown', onEsc);
@@ -647,6 +786,7 @@
 
       const onProceed = () => cleanup('proceed');
       const onCreate = () => cleanup('create-branch');
+      const onCreateWorktree = () => cleanup('create-worktree');
       const onCancel = () => cleanup('cancel');
       const onEsc = (e) => {
         if (e.key === 'Escape') {
@@ -657,6 +797,7 @@
 
       el.btnProtectedRunAnyway.addEventListener('click', onProceed);
       el.btnProtectedCreateBranch.addEventListener('click', onCreate);
+      el.btnProtectedCreateWorktree.addEventListener('click', onCreateWorktree);
       el.btnProtectedCancel.addEventListener('click', onCancel);
       el.btnProtectedClose.addEventListener('click', onCancel);
       document.addEventListener('keydown', onEsc);
@@ -907,6 +1048,7 @@
       const [data] = await Promise.all([
         apiJson(`/api/artifacts?workspace=${encodeURIComponent(state.activeWorkspace)}`),
         refreshGitBranch(),
+        refreshWorktrees(),
       ]);
 
       state.lastArtifacts = data;
@@ -995,6 +1137,7 @@
     }
 
     for (const ws of state.workspaces) {
+      const activeRun = state.activeRunsByWorkspace.get(ws.path) || ws.activeRun;
       const btn = document.createElement('button');
       btn.className = `ws-item ${ws.path === state.activeWorkspace ? 'active' : ''}`;
       btn.setAttribute('role', 'listitem');
@@ -1005,14 +1148,184 @@
             <span class="ws-name">${escapeHtml(ws.name)}</span>
           </div>
           <span class="ws-badges">
+            ${activeRun ? `<span class="badge running" title="Agente activo en segundo plano (${escapeHtml(activeRun.mode)} · ${escapeHtml(activeRun.agent)})"><span class="badge-pulse-dot"></span>${escapeHtml(activeRun.mode)}</span>` : ''}
+            ${ws.isWorktree ? '<span class="badge worktree">wt</span>' : ''}
             ${ws.initialized ? '<span class="badge factory">factory</span>' : ''}
-            ${ws.isGit ? '<span class="badge">git</span>' : ''}
+            ${ws.isGit && !ws.isWorktree ? '<span class="badge">git</span>' : ''}
           </span>
         </div>
         <div class="ws-path">${escapeHtml(ws.path)}</div>
       `;
       btn.addEventListener('click', () => selectWorkspace(ws.path));
       el.workspaceList.appendChild(btn);
+    }
+  }
+
+  async function refreshRunsStatus() {
+    try {
+      const data = await apiJson('/api/runs');
+      const nextMap = new Map();
+      for (const r of data.runs || []) {
+        if (r.status === 'running') {
+          nextMap.set(r.workspace, r);
+        }
+      }
+      state.activeRunsByWorkspace = nextMap;
+      renderWorkspaces();
+
+      if (nextMap.size > 0 && !state.runsPollTimerId) {
+        state.runsPollTimerId = setInterval(() => {
+          refreshRunsStatus();
+        }, 3500);
+      } else if (nextMap.size === 0 && state.runsPollTimerId) {
+        clearInterval(state.runsPollTimerId);
+        state.runsPollTimerId = null;
+      }
+      return data.runs || [];
+    } catch {
+      return [];
+    }
+  }
+
+  function detachActiveStreamViewer() {
+    if (state.abortController) {
+      state.abortController.abort();
+      state.abortController = null;
+    }
+    state.currentRunId = null;
+    setRunningUI(false);
+  }
+
+  async function reattachWorkspaceRunIfAny(workspacePath) {
+    if (!workspacePath) return;
+    const activeRun = state.activeRunsByWorkspace.get(workspacePath);
+    if (!activeRun || activeRun.status !== 'running') return;
+    if (state.currentRunId === activeRun.runId) return;
+
+    const history = loadChatHistory(workspacePath);
+    let assistantMsg = history.find((m) => m.role === 'assistant' && m.runId === activeRun.runId);
+    if (!assistantMsg) {
+      assistantMsg = {
+        role: 'assistant',
+        runId: activeRun.runId,
+        mode: activeRun.mode,
+        agent: activeRun.agent,
+        effort: activeRun.effort,
+        content: '',
+        logs: '',
+        streaming: true,
+        timestamp: activeRun.startedAt,
+      };
+      history.push(assistantMsg);
+    } else {
+      assistantMsg.streaming = true;
+    }
+
+    if (el.welcomeCard.parentNode === el.chatMessages) {
+      el.chatMessages.innerHTML = '';
+    }
+    renderChatForWorkspace();
+    let assistantNodeRef = el.chatMessages.lastElementChild;
+    if (!assistantNodeRef) {
+      assistantNodeRef = renderChatMessageNode(assistantMsg);
+      el.chatMessages.appendChild(assistantNodeRef);
+    }
+
+    const controller = new AbortController();
+    state.abortController = controller;
+    state.currentRunId = activeRun.runId;
+    const startedAtMs = new Date(activeRun.startedAt).getTime() || Date.now();
+    setRunningUI(true, startedAtMs);
+
+    const rerenderLive = () => {
+      if (state.activeWorkspace !== workspacePath) return;
+      const fresh = renderChatMessageNode(assistantMsg);
+      assistantNodeRef.replaceWith(fresh);
+      assistantNodeRef = fresh;
+      el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
+    };
+
+    let completedSuccessfully = false;
+    let detachedByNavigation = false;
+
+    try {
+      const response = await fetch(`/api/runs/${encodeURIComponent(activeRun.runId)}/stream`, {
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`No se pudo reconectar a la ejecución (${response.status})`);
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let idx;
+        while ((idx = buffer.indexOf('\n\n')) !== -1) {
+          const rawEvent = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          let eventType = 'message';
+          let dataLine = '';
+          for (const line of rawEvent.split('\n')) {
+            if (line.startsWith('event:')) eventType = line.slice(6).trim();
+            if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+          }
+          if (!dataLine) continue;
+          const payload = JSON.parse(dataLine);
+
+          if (eventType === 'snapshot') {
+            assistantMsg.content = payload.assistantText || '';
+            assistantMsg.logs = payload.logsText || '';
+            assistantMsg.streaming = payload.status === 'running';
+            rerenderLive();
+          } else if (eventType === 'chunk') {
+            if (payload.stream === 'assistant') assistantMsg.content += payload.text;
+            else assistantMsg.logs += payload.text;
+            rerenderLive();
+          } else if (eventType === 'done') {
+            assistantMsg.streaming = false;
+            assistantMsg.durationSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
+            if (payload.code === 0) {
+              completedSuccessfully = true;
+              if (!assistantMsg.content.trim()) assistantMsg.content = 'Ejecución completada correctamente.';
+            }
+            rerenderLive();
+          }
+        }
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        detachedByNavigation = true;
+      } else {
+        assistantMsg.streaming = false;
+        assistantMsg.logs += `\n[Error reconexión] ${err.message}\n`;
+        rerenderLive();
+      }
+    } finally {
+      if (!detachedByNavigation) {
+        assistantMsg.streaming = false;
+        saveChatHistory(workspacePath, history);
+        if (state.currentRunId === activeRun.runId) {
+          state.currentRunId = null;
+          state.abortController = null;
+          setRunningUI(false);
+        }
+        await refreshRunsStatus();
+        if (state.activeWorkspace === workspacePath) {
+          const latestArts = await refreshArtifacts();
+          if (completedSuccessfully) {
+            const nextMode = computeNextAfterSuccess(activeRun.mode, latestArts);
+            el.modeSelect.value = nextMode;
+            updatePipelineUI();
+            showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
+          }
+        }
+      } else {
+        saveChatHistory(workspacePath, history);
+      }
     }
   }
 
@@ -1047,12 +1360,13 @@
     state.activeWorkspace = data.activeWorkspace;
     state.workspaces = data.workspaces || [];
     state.basePaths = data.basePaths || [];
-    renderWorkspaces();
+    await refreshRunsStatus();
     renderBasePathsDatalist();
     updateHeaderWorkspace();
     renderChatForWorkspace();
     if (state.activeWorkspace) {
       await refreshArtifacts();
+      reattachWorkspaceRunIfAny(state.activeWorkspace);
     } else {
       renderGitBranchUI();
       updatePipelineUI();
@@ -1061,6 +1375,8 @@
 
   async function selectWorkspace(targetPath) {
     try {
+      // Detach viewer from previous workspace stream WITHOUT stopping the background agent
+      detachActiveStreamViewer();
       const data = await apiJson('/api/workspaces/select', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1071,10 +1387,11 @@
       state.pendingAttachments = [];
       state.dirty = { intent: false, spec: false, plan: false, qa: false };
       renderPendingAttachments();
-      renderWorkspaces();
+      await refreshRunsStatus();
       updateHeaderWorkspace();
       renderChatForWorkspace();
       await refreshArtifacts();
+      reattachWorkspaceRunIfAny(state.activeWorkspace);
       el.sidebar.classList.remove('open');
     } catch (err) {
       showToast(err.message);
@@ -1158,14 +1475,14 @@
   /* ========================
      PHASE EXECUTION (SSE + STREAM TIMER + PROTECTED BRANCH GUARD)
      ======================== */
-  function setRunningUI(isRunning) {
+  function setRunningUI(isRunning, customStartMs = null) {
     el.btnSend.disabled = isRunning;
     el.btnNextPhase.disabled = isRunning;
     el.btnStop.classList.toggle('hidden', !isRunning);
 
     clearInterval(state.streamTimerId);
     if (isRunning) {
-      state.streamStartMs = Date.now();
+      state.streamStartMs = customStartMs || Date.now();
       state.streamTimerId = setInterval(() => {
         const label = formatElapsedSeconds(Date.now() - state.streamStartMs);
         document.querySelectorAll('[data-live-timer]').forEach((node) => {
@@ -1204,12 +1521,17 @@
           openNewBranchModal(() => runFactoryPhase({ skipBranchConfirm: true }));
           return;
         }
+        if (decision === 'create-worktree') {
+          openWorktreesModal(() => runFactoryPhase({ skipBranchConfirm: true }));
+          return;
+        }
       }
     }
 
+    const runWorkspace = state.activeWorkspace;
     dismissLongPasteBanner();
     const attachments = [...state.pendingAttachments];
-    const history = loadChatHistory(state.activeWorkspace);
+    const history = loadChatHistory(runWorkspace);
     const startedAtMs = Date.now();
 
     const userMsg = {
@@ -1253,6 +1575,7 @@
     setRunningUI(true);
 
     const rerenderLive = () => {
+      if (state.activeWorkspace !== runWorkspace) return;
       const fresh = renderChatMessageNode(assistantMsg);
       assistantNodeRef.replaceWith(fresh);
       assistantNodeRef = fresh;
@@ -1260,6 +1583,7 @@
     };
 
     let completedSuccessfully = false;
+    let detachedByNavigation = false;
 
     try {
       const response = await fetch('/api/run', {
@@ -1267,7 +1591,7 @@
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          workspace: state.activeWorkspace,
+          workspace: runWorkspace,
           mode,
           prompt,
           attachments,
@@ -1308,8 +1632,11 @@
 
           if (eventType === 'start') {
             state.currentRunId = payload.runId;
+            assistantMsg.runId = payload.runId;
             if (payload.agent) assistantMsg.agent = payload.agent;
             assistantMsg.logs += `$ ${payload.command}\n`;
+            saveChatHistory(runWorkspace, history);
+            refreshRunsStatus();
             rerenderLive();
           } else if (eventType === 'chunk') {
             if (payload.stream === 'assistant') {
@@ -1329,6 +1656,10 @@
               if (!assistantMsg.content.trim()) {
                 assistantMsg.content = 'Ejecución completada correctamente.';
               }
+            } else if (payload.status === 'stopped') {
+              if (!assistantMsg.content.trim()) {
+                assistantMsg.content = 'Ejecución detenida manualmente.';
+              }
             } else if (!assistantMsg.content.trim()) {
               assistantMsg.content = `El proceso finalizó con código ${payload.code}. Revisa la salida de terminal.`;
             }
@@ -1337,44 +1668,53 @@
         }
       }
     } catch (err) {
-      assistantMsg.streaming = false;
-      assistantMsg.durationSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
       if (err.name === 'AbortError') {
-        assistantMsg.logs += '\n[Proceso detenido por el usuario]\n';
-        if (!assistantMsg.content.trim()) {
-          assistantMsg.content = 'Ejecución detenida manualmente.';
-        }
+        // Viewer detached (workspace switched) — agent continues running in background!
+        detachedByNavigation = true;
       } else {
+        assistantMsg.streaming = false;
+        assistantMsg.durationSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
         assistantMsg.logs += `\n[Error] ${err.message}\n`;
         assistantMsg.content = assistantMsg.content || `Error: ${err.message}`;
+        rerenderLive();
       }
-      rerenderLive();
     } finally {
-      assistantMsg.streaming = false;
-      state.currentRunId = null;
-      state.abortController = null;
-      setRunningUI(false);
-      saveChatHistory(state.activeWorkspace, history);
-      const latestArts = await refreshArtifacts();
-      if (completedSuccessfully) {
-        const nextMode = computeNextAfterSuccess(mode, latestArts);
-        el.modeSelect.value = nextMode;
-        updatePipelineUI();
-        showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
+      if (!detachedByNavigation) {
+        assistantMsg.streaming = false;
+        if (state.activeWorkspace === runWorkspace) {
+          state.currentRunId = null;
+          state.abortController = null;
+          setRunningUI(false);
+        }
+        saveChatHistory(runWorkspace, history);
+        await refreshRunsStatus();
+        if (state.activeWorkspace === runWorkspace) {
+          const latestArts = await refreshArtifacts();
+          if (completedSuccessfully) {
+            const nextMode = computeNextAfterSuccess(mode, latestArts);
+            el.modeSelect.value = nextMode;
+            updatePipelineUI();
+            showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
+          }
+        }
+      } else {
+        saveChatHistory(runWorkspace, history);
       }
     }
   }
 
   async function stopRunningPhase() {
     if (state.currentRunId) {
-      fetch('/api/run/stop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runId: state.currentRunId }),
-      }).catch(() => {});
-    }
-    if (state.abortController) {
-      state.abortController.abort();
+      try {
+        await fetch('/api/run/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ runId: state.currentRunId }),
+        });
+        showToast('Deteniendo ejecución…');
+      } catch {
+        // Ignore
+      }
     }
   }
 
@@ -1466,9 +1806,39 @@
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
   });
 
-  // Git Branch Badge & "+ Nueva rama" Button
+  // Git Branch Badge, "+ Nueva rama" & Worktrees Manager
   el.btnNewBranch.addEventListener('click', () => openNewBranchModal());
   el.gitBranchBadge.addEventListener('click', () => openNewBranchModal());
+  el.btnWorktrees.addEventListener('click', () => openWorktreesModal());
+
+  el.formNewWorktree.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawName = el.newWorktreeInput.value.trim();
+    if (!rawName) return;
+    const submitBtn = el.formNewWorktree.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await apiJson('/api/git/worktrees', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspace: state.activeWorkspace,
+          name: rawName,
+        }),
+      });
+      el.newWorktreeInput.value = '';
+      el.modalWorktrees.classList.add('hidden');
+      showToast(`Worktree creado: ${res.worktree.branch}`);
+      await selectWorkspace(res.workspace.path);
+      const pendingCb = state.afterWorktreeCreatedCallback;
+      state.afterWorktreeCreatedCallback = null;
+      if (pendingCb) pendingCb();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
 
   el.formNewBranch.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1515,6 +1885,7 @@
     const mode = el.modeSelect.value;
     if (MULTI_ENGINE_MODES.has(mode)) {
       state.phaseAgents[mode] = btn.dataset.agent;
+      savePhaseAgents(state.phaseAgents);
     }
     updatePipelineUI();
   });
@@ -1595,6 +1966,7 @@
       if (!el.modalConfirmProtected.classList.contains('hidden')) return;
       document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach((m) => m.classList.add('hidden'));
       state.afterBranchCreatedCallback = null;
+      state.afterWorktreeCreatedCallback = null;
       dismissLongPasteBanner();
       return;
     }
@@ -1766,6 +2138,7 @@
     btn.addEventListener('click', () => {
       document.getElementById(btn.dataset.close).classList.add('hidden');
       state.afterBranchCreatedCallback = null;
+      state.afterWorktreeCreatedCallback = null;
     });
   });
 

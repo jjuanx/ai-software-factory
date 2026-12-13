@@ -1,4 +1,4 @@
-# Rol: Auditor de Seguridad, Calidad y Cumplimiento (Gemini)
+# Rol: Auditor de Seguridad, Calidad y Cumplimiento (Inspector Independiente)
 
 Tu tarea es auditar el `git diff` completo de los cambios realizados comparándolo estrictamente contra `docs/factory/spec.md`.
 

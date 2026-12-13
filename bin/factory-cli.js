@@ -50,7 +50,7 @@ function buildSanitizedEnv() {
 const SANITIZED_ENV = buildSanitizedEnv();
 
 function usage() {
-  console.log(`AI Software Factory (Gemini Triaje/Auditoría + Claude Code Build)
+  console.log(`AI Software Factory — Orquestador Multi-Motor (Patrón A: Opus Spec/Audit + Gemini Build)
 
 Uso:
   factory [--effort <nivel>] <subcomando> [argumentos]
@@ -58,25 +58,28 @@ Uso:
 Subcomandos:
   init [--force]         Inicializa docs/factory/{intent,spec,plan}.md,
                          .claude/settings.json, CLAUDE.md y GEMINI.md
-  discover "<idea>"      Fase 1: Office Hours con Gemini (preguntas + intent.md)
-  spec "<descripción>"   Fase 2: Genera docs/factory/intent.md y spec.md (Gemini)
+  discover [--agent A] "<idea>"
+                         Fase 1: Office Hours (preguntas + intent.md) [def: gemini]
+  spec [--agent A] "<descripción>"
+                         Fase 2: Genera intent.md y spec.md [def: opus]
   plan [--agent A] [notas]
-                         Fase 3: Divide spec.md en tareas atómicas en plan.md
-                         (--agent gemini|sonnet|opus, por defecto gemini)
-  test-gen [notas]       Fase 4: Escribe tests TDD en rojo sin lógica (Gemini)
+                         Fase 3: Divide spec.md en tareas atómicas [def: gemini]
+  test-gen [--agent A] [notas]
+                         Fase 4: Escribe tests TDD en rojo [def: gemini]
   build [--agent A] [--all] [flags]
-                         Fase 5A: Implementa siguiente tarea (o --all)
-                         (--agent gemini|sonnet|opus, por defecto sonnet)
+                         Fase 5A: Implementa siguiente tarea (o --all) [def: gemini]
   build-pro [--all]      Fase 5B: Implementa o depura tarea compleja con Opus
-  qa [--agent A] [notas] Fase 6: Ejecuta QA funcional y genera qa-report.md
-                         (--agent gemini|sonnet|opus, por defecto gemini)
-  audit                  Fase 7: Audita git diff contra spec.md (Gemini)
+  qa [--agent A] [notas] Fase 6: Ejecuta QA funcional y genera qa-report.md [def: gemini]
+  audit [--agent A]      Fase 7: Audita git diff contra spec.md [def: opus]
+  worktree <list|add|remove> [args]
+                         Gestiona git worktrees aislados por ticket/feature
   status                 Muestra artefactos existentes y progreso de plan.md
   ui                     Arranca la interfaz web local (puerto 4321) y la abre
                          en tu navegador
   help                   Muestra este menú de ayuda
 
 Opciones globales:
+  --agent <motor>        gemini (Neon/AI Pro), sonnet u opus
   --effort <nivel>       Nivel de razonamiento: low, medium, high, max`);
 }
 
@@ -223,7 +226,7 @@ function invokeGeminiPrint(mode, promptText) {
   process.exit(1);
 }
 
-function invokeClaudePhase(model, promptName, userText) {
+function invokeClaudePhase(model, promptName, userText, extraArgs = []) {
   if (!commandExists('claude')) {
     console.error("Error: No se encontró el CLI 'claude' en el PATH.");
     process.exit(1);
@@ -232,9 +235,25 @@ function invokeClaudePhase(model, promptName, userText) {
   fs.mkdirSync(path.join('docs', 'factory'), { recursive: true });
   const args = ['--model', model];
   if (EFFORT) args.push('--effort', EFFORT);
+  args.push(...extraArgs);
   const finalUser = userText || 'Ejecuta estrictamente las instrucciones del sistema sobre el repositorio actual.';
   args.push('--append-system-prompt', sysPrompt, finalUser);
   runInteractiveOrPipe('claude', args);
+}
+
+function invokeClaudePrint(model, promptName, stdinPayload, readOnly = false) {
+  if (!commandExists('claude')) {
+    console.error("Error: No se encontró el CLI 'claude' en el PATH.");
+    process.exit(1);
+  }
+  const sysPrompt = requirePrompt(promptName);
+  const args = ['--model', model, '-p'];
+  if (EFFORT) args.push('--effort', EFFORT);
+  if (readOnly) {
+    args.push('--allowedTools', 'Read,Glob,Grep');
+  }
+  args.push('--append-system-prompt', sysPrompt);
+  runInteractiveOrPipe('claude', args, stdinPayload);
 }
 
 function writeIfNeeded(relTarget, force, content) {
@@ -249,11 +268,18 @@ function writeIfNeeded(relTarget, force, content) {
 }
 
 function ensureGitExcludes() {
-  const isGitDir = fs.existsSync('.git') && fs.statSync('.git').isDirectory();
   let targetFile = '.gitignore';
-  if (isGitDir) {
-    fs.mkdirSync(path.join('.git', 'info'), { recursive: true });
-    targetFile = path.join('.git', 'info', 'exclude');
+  try {
+    const excludePath = runGitCapture(['rev-parse', '--git-path', 'info/exclude']).trim();
+    if (excludePath) {
+      fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+      targetFile = excludePath;
+    }
+  } catch {
+    if (fs.existsSync('.git') && fs.statSync('.git').isDirectory()) {
+      fs.mkdirSync(path.join('.git', 'info'), { recursive: true });
+      targetFile = path.join('.git', 'info', 'exclude');
+    }
   }
 
   const readLines = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8').split(/\r?\n/) : []);
@@ -564,7 +590,7 @@ function runGitCapture(gitArgs, allowExit1 = false) {
 }
 
 function cmdAudit(args) {
-  parsePhaseFlags(args);
+  const { agent, notes } = parsePhaseFlags(args, 'opus');
   try {
     runGitCapture(['rev-parse', '--is-inside-work-tree']);
   } catch {
@@ -576,7 +602,6 @@ function cmdAudit(args) {
     process.exit(1);
   }
 
-  const instructions = requirePrompt('audit-gemini.md');
   let hasHead = true;
   try {
     runGitCapture(['rev-parse', '--verify', 'HEAD']);
@@ -611,8 +636,136 @@ function cmdAudit(args) {
   }
 
   const specContent = fs.readFileSync('docs/factory/spec.md', 'utf8');
-  const auditPrompt = `${instructions}\n\n---\n\n## docs/factory/spec.md\n\`\`\`markdown\n${specContent}\n\`\`\`\n\n---\n\n## Git Diff Completo\n\`\`\`diff\n${fullDiff}\n\`\`\`\n`;
-  invokeGeminiPrint('', auditPrompt);
+  const notesBlock = notes ? `\n\n---\n\n## Notas del Usuario\n${notes}\n` : '';
+  const diffPayload = `## docs/factory/spec.md\n\`\`\`markdown\n${specContent}\n\`\`\`\n\n---\n\n## Git Diff Completo\n\`\`\`diff\n${fullDiff}\n\`\`\`${notesBlock}\n`;
+
+  if (agent === 'gemini') {
+    const instructions = requirePrompt('audit-gemini.md');
+    invokeGeminiPrint('plan', `${instructions}\n\n---\n\n${diffPayload}`);
+    return;
+  }
+
+  invokeClaudePrint(agent, 'audit-gemini.md', `Audita estrictamente el siguiente Git Diff contra docs/factory/spec.md:\n\n${diffPayload}`, true);
+}
+
+function slugifyWorktreeName(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^feat\//, '')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function listWorktreesRaw() {
+  const raw = runGitCapture(['worktree', 'list', '--porcelain']);
+  const blocks = raw.trim().split(/\r?\n\r?\n/).filter(Boolean);
+  return blocks.map((blk, index) => {
+    const entry = { path: '', head: '', branch: null, bare: false, detached: false, isMain: index === 0 };
+    for (const line of blk.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) entry.path = line.slice(9).trim();
+      else if (line.startsWith('HEAD ')) entry.head = line.slice(5).trim();
+      else if (line.startsWith('branch ')) entry.branch = line.slice(7).trim().replace(/^refs\/heads\//, '');
+      else if (line === 'bare') entry.bare = true;
+      else if (line === 'detached') entry.detached = true;
+    }
+    return entry;
+  });
+}
+
+function cmdWorktree(args) {
+  const action = args[0] || 'list';
+  try {
+    runGitCapture(['rev-parse', '--is-inside-work-tree']);
+  } catch {
+    console.error('Error: El directorio actual no es un repositorio Git.');
+    process.exit(1);
+  }
+
+  if (action === 'list' || action === 'ls') {
+    const items = listWorktreesRaw();
+    console.log(`Git Worktrees (${items.length}):\n`);
+    for (const wt of items) {
+      const tag = wt.isMain ? '[main]' : '[worktree]';
+      const br = wt.branch || (wt.detached ? `HEAD (${wt.head.slice(0, 7)})` : 'sin rama');
+      console.log(`  ${tag.padEnd(11)} ${br.padEnd(28)} ${wt.path}`);
+    }
+    return;
+  }
+
+  if (action === 'add' || action === 'new') {
+    let rawName = '';
+    let baseRef = '';
+    for (let i = 1; i < args.length; i += 1) {
+      if (args[i] === '--base' && i + 1 < args.length) {
+        baseRef = args[i + 1];
+        i += 1;
+      } else if (!rawName) {
+        rawName = args[i];
+      }
+    }
+    const slug = slugifyWorktreeName(rawName);
+    if (!slug) {
+      console.error('Uso: factory worktree add <nombre-ticket> [--base <rama>]');
+      process.exit(1);
+    }
+    const branchName = rawName.includes('/') ? rawName.trim() : `feat/${slug}`;
+    const repoTop = path.resolve(runGitCapture(['rev-parse', '--show-toplevel']).trim());
+    const repoName = path.basename(repoTop);
+    const wtRoot = path.join(path.dirname(repoTop), '.factory-worktrees', repoName);
+    const wtPath = path.join(wtRoot, slug);
+    fs.mkdirSync(wtRoot, { recursive: true });
+
+    const gitArgs = ['worktree', 'add', '-b', branchName, wtPath];
+    if (baseRef) gitArgs.push(baseRef);
+    runGitCapture(gitArgs);
+
+    const srcFactory = path.join(repoTop, 'docs', 'factory');
+    const dstFactory = path.join(wtPath, 'docs', 'factory');
+    if (fs.existsSync(srcFactory)) {
+      fs.mkdirSync(dstFactory, { recursive: true });
+      for (const f of ['intent.md', 'spec.md', 'plan.md']) {
+        const srcFile = path.join(srcFactory, f);
+        const dstFile = path.join(dstFactory, f);
+        if (fs.existsSync(srcFile) && !fs.existsSync(dstFile)) {
+          fs.copyFileSync(srcFile, dstFile);
+        }
+      }
+    }
+
+    console.log(`Worktree creado:\n  Ruta: ${wtPath}\n  Rama: ${branchName}`);
+    return;
+  }
+
+  if (action === 'remove' || action === 'rm') {
+    const target = args[1];
+    const force = args.includes('--force');
+    if (!target) {
+      console.error('Uso: factory worktree remove <ruta|nombre> [--force]');
+      process.exit(1);
+    }
+    const items = listWorktreesRaw();
+    const match = items.find(
+      (wt) =>
+        !wt.isMain &&
+        (path.resolve(wt.path).toLowerCase() === path.resolve(target).toLowerCase() ||
+          path.basename(wt.path).toLowerCase() === target.toLowerCase() ||
+          (wt.branch && wt.branch.toLowerCase() === target.toLowerCase()))
+    );
+    if (!match) {
+      console.error(`No se encontró un worktree secundario que coincida con '${target}'.`);
+      process.exit(1);
+    }
+    const rmArgs = ['worktree', 'remove'];
+    if (force) rmArgs.push('--force');
+    rmArgs.push(match.path);
+    runGitCapture(rmArgs);
+    console.log(`Worktree eliminado: ${match.path}`);
+    return;
+  }
+
+  console.error('Uso: factory worktree <list|add|remove> [args]');
+  process.exit(1);
 }
 
 function cmdStatus() {
@@ -757,21 +910,30 @@ async function main() {
       cmdInit(rest);
       break;
     case 'discover': {
-      const { notes } = parsePhaseFlags(rest);
+      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
       if (!notes) {
         console.error('Error: Indica la idea inicial. Ejemplo: factory discover "Sistema de pagos"');
         process.exit(1);
       }
-      invokeGeminiPhase('discover-gemini.md', notes);
+      if (agent === 'gemini') {
+        invokeGeminiPhase('discover-gemini.md', notes);
+      } else {
+        invokeClaudePhase(agent, 'discover-gemini.md', notes);
+      }
       break;
     }
     case 'spec': {
-      const { notes } = parsePhaseFlags(rest);
-      if (!notes) {
+      const { agent, notes } = parsePhaseFlags(rest, 'opus');
+      if (!notes && !fs.existsSync('docs/factory/intent.md')) {
         console.error('Error: Debes indicar una descripción. Ejemplo: factory spec "Añadir login OAuth"');
         process.exit(1);
       }
-      invokeGeminiPhase('triage-gemini.md', notes);
+      if (agent === 'gemini') {
+        invokeGeminiPhase('triage-gemini.md', notes);
+      } else {
+        const msg = notes || 'Lee docs/factory/intent.md y el repositorio actual para generar docs/factory/spec.md.';
+        invokeClaudePhase(agent, 'triage-gemini.md', msg);
+      }
       break;
     }
     case 'plan': {
@@ -779,7 +941,7 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest);
+      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
       if (agent === 'gemini') {
         invokeGeminiPhase('plan-atomic.md', notes);
       } else {
@@ -795,12 +957,19 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
         process.exit(1);
       }
-      const { notes } = parsePhaseFlags(rest);
-      invokeGeminiPhase('testgen-gemini.md', notes);
+      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
+      if (agent === 'gemini') {
+        invokeGeminiPhase('testgen-gemini.md', notes);
+      } else {
+        const msg = notes
+          ? `Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.\n\nNotas adicionales: ${notes}`
+          : 'Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.';
+        invokeClaudePhase(agent, 'testgen-gemini.md', msg);
+      }
       break;
     }
     case 'build':
-      runBuildPhase('sonnet', rest);
+      runBuildPhase('gemini', rest);
       break;
     case 'build-pro':
       runBuildPhase('opus', rest);
@@ -810,7 +979,7 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero las fases previas.');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest);
+      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
       if (agent === 'gemini') {
         invokeGeminiPhase('qa-gemini.md', notes);
       } else {
@@ -823,6 +992,10 @@ async function main() {
     }
     case 'audit':
       cmdAudit(rest);
+      break;
+    case 'worktree':
+    case 'wt':
+      cmdWorktree(rest);
       break;
     case 'status':
       cmdStatus();
