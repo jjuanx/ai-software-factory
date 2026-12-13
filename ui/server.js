@@ -1023,6 +1023,12 @@ app.post('/api/git/worktrees/remove', (req, res) => {
     if (target.isMain) {
       return res.status(400).json({ error: 'No se puede eliminar el worktree principal del repositorio.' });
     }
+    const runningInTarget = getActiveRunForWorkspace(target.path);
+    if (runningInTarget && !force) {
+      return res.status(409).json({
+        error: `Hay un agente ejecutándose en este worktree (${runningInTarget.mode} · ${runningInTarget.agent}). Detén la ejecución antes de eliminarlo.`,
+      });
+    }
     const mainWt = worktrees.find((w) => w.isMain);
     const execCwd = mainWt ? mainWt.path : workspaceDir;
     const rmArgs = ['worktree', 'remove'];

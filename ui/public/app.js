@@ -682,12 +682,32 @@
       if (rmBtn) {
         rmBtn.addEventListener('click', async () => {
           rmBtn.disabled = true;
-          try {
-            const res = await apiJson('/api/git/worktrees/remove', {
+          const performRemove = async (forceFlag) =>
+            apiJson('/api/git/worktrees/remove', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ workspace: state.activeWorkspace, worktreePath: wt.path }),
+              body: JSON.stringify({ workspace: state.activeWorkspace, worktreePath: wt.path, force: forceFlag }),
             });
+
+          try {
+            let res;
+            try {
+              res = await performRemove(false);
+            } catch (firstErr) {
+              const msg = String(firstErr.message || '');
+              if (/modified or untracked|--force/i.test(msg)) {
+                const ok = window.confirm(
+                  `El worktree "${wt.name}" contiene archivos sin confirmar (ej. docs/factory/). ¿Eliminarlo igualmente?`
+                );
+                if (!ok) {
+                  rmBtn.disabled = false;
+                  return;
+                }
+                res = await performRemove(true);
+              } else {
+                throw firstErr;
+              }
+            }
             state.worktrees = res.worktrees || [];
             state.workspaces = (res.state && res.state.workspaces) || state.workspaces;
             renderWorktreesModalList();
@@ -1199,10 +1219,47 @@
   async function reattachWorkspaceRunIfAny(workspacePath) {
     if (!workspacePath) return;
     const activeRun = state.activeRunsByWorkspace.get(workspacePath);
+    const history = loadChatHistory(workspacePath);
+
+    // Sync any background runs that finished while viewing another workspace
+    let reconciled = false;
+    for (const msg of history) {
+      if (msg.role === 'assistant' && msg.streaming && msg.runId && (!activeRun || activeRun.runId !== msg.runId)) {
+        try {
+          const finished = await apiJson(`/api/runs/${encodeURIComponent(msg.runId)}`);
+          if (finished && finished.status !== 'running') {
+            msg.content =
+              finished.assistantText ||
+              msg.content ||
+              (finished.status === 'completed'
+                ? 'Ejecución completada correctamente.'
+                : finished.status === 'stopped'
+                  ? 'Ejecución detenida manualmente.'
+                  : `El proceso finalizó con código ${finished.exitCode ?? '?'}.`);
+            msg.logs = finished.logsText || msg.logs;
+            msg.streaming = false;
+            if (finished.startedAt && finished.endedAt) {
+              const ms = new Date(finished.endedAt).getTime() - new Date(finished.startedAt).getTime();
+              if (ms > 0) msg.durationSec = (ms / 1000).toFixed(1);
+            }
+            reconciled = true;
+          }
+        } catch {
+          msg.streaming = false;
+          reconciled = true;
+        }
+      }
+    }
+    if (reconciled) {
+      saveChatHistory(workspacePath, history);
+      if (state.activeWorkspace === workspacePath) {
+        renderChatForWorkspace();
+      }
+    }
+
     if (!activeRun || activeRun.status !== 'running') return;
     if (state.currentRunId === activeRun.runId) return;
 
-    const history = loadChatHistory(workspacePath);
     let assistantMsg = history.find((m) => m.role === 'assistant' && m.runId === activeRun.runId);
     if (!assistantMsg) {
       assistantMsg = {
