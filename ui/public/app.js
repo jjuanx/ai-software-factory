@@ -35,6 +35,16 @@
     qa: 'gemini',
     audit: 'opus',
   };
+  const DEFAULT_PHASE_EFFORTS = {
+    discover: 'medium',
+    spec: 'high',
+    plan: 'medium',
+    'test-gen': 'medium',
+    build: 'medium',
+    qa: 'medium',
+    audit: 'high',
+  };
+  const DEFAULT_LAYOUT_WIDTHS = { sidebar: 276, inspector: 436 };
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i;
   const LONG_PASTE_LINE_THRESHOLD = 150;
 
@@ -60,6 +70,8 @@
     activeWorkspace: null,
     workspaces: [],
     basePaths: [],
+    workspaceFilter: '',
+    expandedProjects: new Set(),
     gitInfo: null,
     worktrees: [],
     activeRunsByWorkspace: new Map(),
@@ -73,7 +85,12 @@
     artifactViews: { intent: 'preview', spec: 'preview', qa: 'preview', plan: 'checklist' },
     lastArtifacts: null,
     effort: 'medium',
+    preset: 'pattern-a',
+    presetsCatalog: [],
     phaseAgents: loadSavedPhaseAgents(),
+    phaseEfforts: { ...DEFAULT_PHASE_EFFORTS },
+    projectRoots: [],
+    settingsDraft: null,
     pendingLongPasteText: null,
     afterBranchCreatedCallback: null,
     afterWorktreeCreatedCallback: null,
@@ -83,6 +100,8 @@
     appShell: document.getElementById('appShell'),
     sidebar: document.getElementById('sidebar'),
     workspaceList: document.getElementById('workspaceList'),
+    workspaceSearch: document.getElementById('workspaceSearch'),
+    workspaceCount: document.getElementById('workspaceCount'),
     activeWsName: document.getElementById('activeWsName'),
     activeWsPath: document.getElementById('activeWsPath'),
     gitBranchBadge: document.getElementById('gitBranchBadge'),
@@ -90,6 +109,10 @@
     btnNewBranch: document.getElementById('btnNewBranch'),
     btnWorktrees: document.getElementById('btnWorktrees'),
     btnWorktreesLabel: document.getElementById('btnWorktreesLabel'),
+    presetQuickSelect: document.getElementById('presetQuickSelect'),
+    btnOpenSettings: document.getElementById('btnOpenSettings'),
+    splitterLeft: document.getElementById('splitterLeft'),
+    splitterRight: document.getElementById('splitterRight'),
     headerEngineChip: document.getElementById('headerEngineChip'),
     headerEngineIcon: document.getElementById('headerEngineIcon'),
     headerEngineLabel: document.getElementById('headerEngineLabel'),
@@ -154,6 +177,14 @@
     worktreeList: document.getElementById('worktreeList'),
     formNewWorktree: document.getElementById('formNewWorktree'),
     newWorktreeInput: document.getElementById('newWorktreeInput'),
+    modalSettings: document.getElementById('modalSettings'),
+    settingsPresetGrid: document.getElementById('settingsPresetGrid'),
+    settingsPhaseMatrix: document.getElementById('settingsPhaseMatrix'),
+    settingsRootsList: document.getElementById('settingsRootsList'),
+    settingsNewRootInput: document.getElementById('settingsNewRootInput'),
+    btnSettingsPickRoot: document.getElementById('btnSettingsPickRoot'),
+    btnSettingsAddRoot: document.getElementById('btnSettingsAddRoot'),
+    btnSaveSettings: document.getElementById('btnSaveSettings'),
     formOpenFolder: document.getElementById('formOpenFolder'),
     formNewProject: document.getElementById('formNewProject'),
     formNewBranch: document.getElementById('formNewBranch'),
@@ -860,6 +891,16 @@
       });
     }
 
+    const phaseEffort = state.phaseEfforts[currentMode] || state.effort || 'medium';
+    state.effort = phaseEffort;
+    el.effortSegmented.querySelectorAll('.seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.effort === phaseEffort);
+    });
+
+    if (el.presetQuickSelect && state.preset) {
+      el.presetQuickSelect.value = state.preset;
+    }
+
     syncEngineAccent();
 
     const arts = state.lastArtifacts;
@@ -1129,18 +1170,69 @@
   /* ========================
      WORKSPACES
      ======================== */
+  function findWorkspaceEntry(targetPath) {
+    if (!targetPath) return null;
+    for (const ws of state.workspaces) {
+      if (ws.path === targetPath) return { workspace: ws, parent: null };
+      if (Array.isArray(ws.worktrees)) {
+        for (const wt of ws.worktrees) {
+          if (wt.path === targetPath) return { workspace: wt, parent: ws };
+        }
+      }
+    }
+    return null;
+  }
+
   function renderWorkspaces() {
     el.workspaceList.innerHTML = '';
-    if (!state.workspaces.length) {
-      el.workspaceList.innerHTML = '<div class="empty-hint">No se detectaron proyectos aún.</div>';
+    const query = String(state.workspaceFilter || '').trim().toLowerCase();
+
+    const filtered = state.workspaces.filter((ws) => {
+      if (!query) return true;
+      const inMain =
+        (ws.name || '').toLowerCase().includes(query) ||
+        (ws.path || '').toLowerCase().includes(query) ||
+        (ws.branch || '').toLowerCase().includes(query);
+      if (inMain) return true;
+      return (
+        Array.isArray(ws.worktrees) &&
+        ws.worktrees.some(
+          (wt) =>
+            (wt.name || '').toLowerCase().includes(query) ||
+            (wt.branch || '').toLowerCase().includes(query) ||
+            (wt.path || '').toLowerCase().includes(query)
+        )
+      );
+    });
+
+    if (el.workspaceCount) {
+      el.workspaceCount.textContent = query ? `${filtered.length}/${state.workspaces.length}` : String(state.workspaces.length);
+    }
+
+    if (!filtered.length) {
+      el.workspaceList.innerHTML = query
+        ? '<div class="empty-hint">Ningún proyecto coincide con el filtro.</div>'
+        : '<div class="empty-hint">No se detectaron proyectos Git aún.</div>';
       return;
     }
 
-    for (const ws of state.workspaces) {
+    for (const ws of filtered) {
+      const worktrees = Array.isArray(ws.worktrees) ? ws.worktrees : [];
       const activeRun = state.activeRunsByWorkspace.get(ws.path) || ws.activeRun;
+      const childHasActiveRun = worktrees.some((wt) => Boolean(state.activeRunsByWorkspace.get(wt.path) || wt.activeRun));
+      const childIsActive = worktrees.some((wt) => wt.path === state.activeWorkspace);
+      const isExpanded =
+        worktrees.length > 0 &&
+        (state.expandedProjects.has(ws.path) || childIsActive || childHasActiveRun || Boolean(query));
+
+      const group = document.createElement('div');
+      group.className = 'ws-project-group';
+      group.setAttribute('role', 'listitem');
+
       const btn = document.createElement('button');
-      btn.className = `ws-item ${ws.path === state.activeWorkspace ? 'active' : ''}`;
-      btn.setAttribute('role', 'listitem');
+      btn.type = 'button';
+      btn.className = `ws-item ${ws.path === state.activeWorkspace ? 'active' : ''} ${activeRun || childHasActiveRun ? 'has-running' : ''}`;
+      btn.title = `${ws.name}${ws.branch ? ` (${ws.branch})` : ''}\n${ws.path}${worktrees.length ? `\n${worktrees.length} worktree(s)` : ''}`;
       btn.innerHTML = `
         <div class="ws-item-top">
           <div class="ws-name-wrap">
@@ -1148,16 +1240,66 @@
             <span class="ws-name">${escapeHtml(ws.name)}</span>
           </div>
           <span class="ws-badges">
-            ${activeRun ? `<span class="badge running" title="Agente activo en segundo plano (${escapeHtml(activeRun.mode)} · ${escapeHtml(activeRun.agent)})"><span class="badge-pulse-dot"></span>${escapeHtml(activeRun.mode)}</span>` : ''}
-            ${ws.isWorktree ? '<span class="badge worktree">wt</span>' : ''}
+            ${activeRun ? `<span class="badge running" title="Agente activo (${escapeHtml(activeRun.mode)} · ${escapeHtml(activeRun.agent)})"><span class="badge-pulse-dot"></span>${escapeHtml(activeRun.mode)}</span>` : ''}
+            ${!activeRun && childHasActiveRun ? '<span class="badge running" title="Agente activo en un worktree"><span class="badge-pulse-dot"></span>wt</span>' : ''}
+            ${worktrees.length > 0 ? `<span class="ws-wt-toggle" data-wt-toggle title="Mostrar/ocultar ${worktrees.length} worktree(s)">${isExpanded ? '▾' : '▸'} ${worktrees.length} wt</span>` : ''}
             ${ws.initialized ? '<span class="badge factory">factory</span>' : ''}
-            ${ws.isGit && !ws.isWorktree ? '<span class="badge">git</span>' : ''}
+            ${ws.isGit && worktrees.length === 0 ? '<span class="badge">git</span>' : ''}
           </span>
         </div>
-        <div class="ws-path">${escapeHtml(ws.path)}</div>
+        <div class="ws-path">${escapeHtml(ws.branch ? `${ws.branch} · ${ws.path}` : ws.path)}</div>
       `;
+
+      const toggleEl = btn.querySelector('[data-wt-toggle]');
+      if (toggleEl) {
+        toggleEl.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (state.expandedProjects.has(ws.path)) {
+            state.expandedProjects.delete(ws.path);
+          } else {
+            state.expandedProjects.add(ws.path);
+          }
+          renderWorkspaces();
+        });
+      }
+
       btn.addEventListener('click', () => selectWorkspace(ws.path));
-      el.workspaceList.appendChild(btn);
+      group.appendChild(btn);
+
+      if (isExpanded && worktrees.length > 0) {
+        const visibleWorktrees = query
+          ? worktrees.filter(
+              (wt) =>
+                (wt.name || '').toLowerCase().includes(query) ||
+                (wt.branch || '').toLowerCase().includes(query) ||
+                (wt.path || '').toLowerCase().includes(query) ||
+                (ws.name || '').toLowerCase().includes(query)
+            )
+          : worktrees;
+        const list = document.createElement('div');
+        list.className = 'ws-worktree-children';
+        for (const wt of visibleWorktrees) {
+          const wtRun = state.activeRunsByWorkspace.get(wt.path) || wt.activeRun;
+          const wtBtn = document.createElement('button');
+          wtBtn.type = 'button';
+          wtBtn.className = `ws-wt-item ${wt.path === state.activeWorkspace ? 'active' : ''}`;
+          wtBtn.title = wt.path;
+          wtBtn.innerHTML = `
+            <span class="ws-wt-name">
+              <svg width="12" height="12" aria-hidden="true"><use href="#icon-git-branch"></use></svg>
+              <span>${escapeHtml(wt.branch || wt.name)}</span>
+            </span>
+            <span class="ws-badges">
+              ${wtRun ? `<span class="badge running"><span class="badge-pulse-dot"></span>${escapeHtml(wtRun.mode)}</span>` : ''}
+            </span>
+          `;
+          wtBtn.addEventListener('click', () => selectWorkspace(wt.path));
+          list.appendChild(wtBtn);
+        }
+        group.appendChild(list);
+      }
+
+      el.workspaceList.appendChild(group);
     }
   }
 
@@ -1330,10 +1472,13 @@
   }
 
   function updateHeaderWorkspace() {
-    const active = state.workspaces.find((w) => w.path === state.activeWorkspace);
-    if (active) {
-      el.activeWsName.textContent = active.name;
-      el.activeWsPath.textContent = active.path;
+    const found = findWorkspaceEntry(state.activeWorkspace);
+    if (found && found.parent) {
+      el.activeWsName.textContent = `${found.parent.name} · wt`;
+      el.activeWsPath.textContent = found.workspace.path;
+    } else if (found && found.workspace) {
+      el.activeWsName.textContent = found.workspace.name;
+      el.activeWsPath.textContent = found.workspace.path;
     } else if (state.activeWorkspace) {
       el.activeWsName.textContent = state.activeWorkspace.split(/[\\/]/).pop();
       el.activeWsPath.textContent = state.activeWorkspace;
@@ -1728,6 +1873,12 @@
       el.inspector.classList.add('open');
     } else {
       el.appShell.classList.remove('inspector-collapsed');
+      // If Inspector was minimized to vertical rail, expand it cleanly when clicking a tab
+      if (el.inspector.classList.contains('is-compact')) {
+        const cur = loadLayoutWidths();
+        const expanded = applyLayoutWidths({ ...cur, inspector: state.lastExpandedInspectorWidth || DEFAULT_LAYOUT_WIDTHS.inspector });
+        saveLayoutWidths(expanded);
+      }
     }
   }
 
@@ -1875,7 +2026,12 @@
   el.effortSegmented.addEventListener('click', (e) => {
     const btn = e.target.closest('.seg-btn');
     if (!btn) return;
+    const mode = el.modeSelect.value;
     state.effort = btn.dataset.effort;
+    if (mode && state.phaseEfforts[mode] !== undefined) {
+      state.phaseEfforts[mode] = btn.dataset.effort;
+      persistQuickConfig({ phaseEfforts: state.phaseEfforts });
+    }
     el.effortSegmented.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
   });
 
@@ -1886,9 +2042,322 @@
     if (MULTI_ENGINE_MODES.has(mode)) {
       state.phaseAgents[mode] = btn.dataset.agent;
       savePhaseAgents(state.phaseAgents);
+      state.preset = detectMatchingPreset(state.phaseAgents);
+      persistQuickConfig({ preset: state.preset, phaseAgents: state.phaseAgents });
     }
     updatePipelineUI();
   });
+
+  /* ========================
+     PATTERN PRESETS, SETTINGS MODAL & RESIZABLE SPLITTERS
+     ======================== */
+  function detectMatchingPreset(phaseAgentsMap) {
+    for (const preset of state.presetsCatalog || []) {
+      const target = preset.phaseAgents || {};
+      const keys = Object.keys(target);
+      if (keys.length > 0 && keys.every((k) => phaseAgentsMap[k] === target[k])) {
+        return preset.id;
+      }
+    }
+    return 'custom';
+  }
+
+  async function persistQuickConfig(partial) {
+    try {
+      const res = await apiJson('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(partial),
+      });
+      if (res.config) {
+        applyServerConfig(res.config, res.presets);
+      }
+    } catch {
+      // Keep local state even if background save fails
+    }
+  }
+
+  function applyServerConfig(config, presets) {
+    if (Array.isArray(presets) && presets.length > 0) {
+      state.presetsCatalog = presets;
+    }
+    if (!config) return;
+    state.preset = config.preset || 'pattern-a';
+    if (config.phaseAgents) {
+      state.phaseAgents = { ...DEFAULT_PHASE_AGENTS, ...config.phaseAgents };
+      savePhaseAgents(state.phaseAgents);
+    }
+    if (config.phaseEfforts) {
+      state.phaseEfforts = { ...DEFAULT_PHASE_EFFORTS, ...config.phaseEfforts };
+    }
+    if (Array.isArray(config.projectRoots)) {
+      state.projectRoots = [...config.projectRoots];
+    }
+    updatePipelineUI();
+  }
+
+  async function loadServerConfig() {
+    try {
+      const data = await apiJson('/api/config');
+      applyServerConfig(data.config, data.presets);
+    } catch {
+      // Fall back to local defaults
+    }
+  }
+
+  if (el.presetQuickSelect) {
+    el.presetQuickSelect.addEventListener('change', async () => {
+      const chosen = el.presetQuickSelect.value;
+      if (chosen === 'custom') {
+        openSettingsModal();
+        return;
+      }
+      try {
+        const res = await apiJson('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preset: chosen }),
+        });
+        applyServerConfig(res.config, res.presets);
+        const found = (res.presets || []).find((p) => p.id === chosen);
+        showToast(`Patrón activo: ${found ? found.name : chosen}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  function renderSettingsModalContent() {
+    const draft = state.settingsDraft;
+    if (!draft) return;
+
+    // 1. Preset cards
+    el.settingsPresetGrid.innerHTML = '';
+    for (const p of state.presetsCatalog) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = `preset-card ${draft.preset === p.id ? 'active' : ''}`;
+      const specA = (AGENT_META[p.phaseAgents.spec] || AGENT_META.opus).short;
+      const buildA = (AGENT_META[p.phaseAgents.build] || AGENT_META.gemini).short;
+      const auditA = (AGENT_META[p.phaseAgents.audit] || AGENT_META.opus).short;
+      card.innerHTML = `
+        <div class="preset-card-top">
+          <span class="preset-card-name">${escapeHtml(p.name)}</span>
+          <span class="badge ${p.id === 'pattern-a' ? 'factory' : ''}">${escapeHtml(p.badge || '')}</span>
+        </div>
+        <div class="preset-card-desc">${escapeHtml(p.description)}</div>
+        <div class="preset-card-summary">
+          <span class="badge">Spec: ${escapeHtml(specA)}</span>
+          <span class="badge">Build: ${escapeHtml(buildA)}</span>
+          <span class="badge">Audit: ${escapeHtml(auditA)}</span>
+        </div>
+      `;
+      card.addEventListener('click', () => {
+        draft.preset = p.id;
+        draft.phaseAgents = { ...p.phaseAgents };
+        draft.phaseEfforts = { ...p.phaseEfforts };
+        renderSettingsModalContent();
+      });
+      el.settingsPresetGrid.appendChild(card);
+    }
+
+    // 2. 7-phase matrix
+    el.settingsPhaseMatrix.innerHTML = '';
+    for (const mode of PIPELINE_ORDER) {
+      const row = document.createElement('div');
+      row.className = 'phase-matrix-row';
+      const curAgent = draft.phaseAgents[mode] || 'gemini';
+      const curEffort = draft.phaseEfforts[mode] || 'medium';
+      row.innerHTML = `
+        <span class="phase-matrix-label">${escapeHtml(MODE_LABELS[mode] || mode)}</span>
+        <select class="phase-matrix-select" data-matrix-agent="${mode}">
+          <option value="gemini" ${curAgent === 'gemini' ? 'selected' : ''}>Gemini Pro (Neon / agy)</option>
+          <option value="sonnet" ${curAgent === 'sonnet' ? 'selected' : ''}>Claude Sonnet</option>
+          <option value="opus" ${curAgent === 'opus' ? 'selected' : ''}>Claude Opus</option>
+        </select>
+        <select class="phase-matrix-select" data-matrix-effort="${mode}">
+          <option value="low" ${curEffort === 'low' ? 'selected' : ''}>Bajo</option>
+          <option value="medium" ${curEffort === 'medium' ? 'selected' : ''}>Medio</option>
+          <option value="high" ${curEffort === 'high' ? 'selected' : ''}>Alto</option>
+          <option value="max" ${curEffort === 'max' ? 'selected' : ''}>Máximo</option>
+        </select>
+      `;
+      row.querySelector('[data-matrix-agent]').addEventListener('change', (e) => {
+        draft.phaseAgents[mode] = e.target.value;
+        draft.preset = detectMatchingPreset(draft.phaseAgents);
+        renderSettingsModalContent();
+      });
+      row.querySelector('[data-matrix-effort]').addEventListener('change', (e) => {
+        draft.phaseEfforts[mode] = e.target.value;
+      });
+      el.settingsPhaseMatrix.appendChild(row);
+    }
+
+    // 3. Project roots
+    el.settingsRootsList.innerHTML = '';
+    if (!draft.projectRoots.length) {
+      el.settingsRootsList.innerHTML = '<span class="field-hint" style="margin:0">Usando rutas automáticas por defecto (C:\\PROYECTOS, ~/Projects, etc.).</span>';
+    } else {
+      draft.projectRoots.forEach((rootPath, idx) => {
+        const chip = document.createElement('span');
+        chip.className = 'root-chip';
+        chip.innerHTML = `<span>${escapeHtml(rootPath)}</span><button type="button" title="Quitar carpeta" aria-label="Quitar ${escapeHtml(rootPath)}">&times;</button>`;
+        chip.querySelector('button').addEventListener('click', () => {
+          draft.projectRoots.splice(idx, 1);
+          renderSettingsModalContent();
+        });
+        el.settingsRootsList.appendChild(chip);
+      });
+    }
+  }
+
+  async function openSettingsModal() {
+    if (!state.presetsCatalog.length) {
+      await loadServerConfig();
+    }
+    state.settingsDraft = {
+      preset: state.preset,
+      phaseAgents: { ...state.phaseAgents },
+      phaseEfforts: { ...state.phaseEfforts },
+      projectRoots: [...state.projectRoots],
+    };
+    renderSettingsModalContent();
+    el.modalSettings.classList.remove('hidden');
+  }
+
+  if (el.btnOpenSettings) {
+    el.btnOpenSettings.addEventListener('click', openSettingsModal);
+  }
+
+  if (el.btnSettingsPickRoot) {
+    el.btnSettingsPickRoot.addEventListener('click', () => {
+      pickFolderIntoInput(el.settingsNewRootInput, el.btnSettingsPickRoot);
+    });
+  }
+
+  if (el.btnSettingsAddRoot) {
+    el.btnSettingsAddRoot.addEventListener('click', () => {
+      const val = el.settingsNewRootInput.value.trim();
+      if (!val || !state.settingsDraft) return;
+      if (!state.settingsDraft.projectRoots.includes(val)) {
+        state.settingsDraft.projectRoots.push(val);
+        renderSettingsModalContent();
+      }
+      el.settingsNewRootInput.value = '';
+    });
+  }
+
+  if (el.btnSaveSettings) {
+    el.btnSaveSettings.addEventListener('click', async () => {
+      if (!state.settingsDraft) return;
+      el.btnSaveSettings.disabled = true;
+      try {
+        const res = await apiJson('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(state.settingsDraft),
+        });
+        applyServerConfig(res.config, res.presets);
+        if (res.state && Array.isArray(res.state.workspaces)) {
+          state.workspaces = res.state.workspaces;
+          state.basePaths = res.state.basePaths || state.basePaths;
+          renderWorkspaces();
+          renderBasePathsDatalist();
+        }
+        el.modalSettings.classList.add('hidden');
+        showToast('Configuración guardada.');
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        el.btnSaveSettings.disabled = false;
+      }
+    });
+  }
+
+  // Draggable Resizable Layout Splitters (Sidebar <-> Main <-> Inspector)
+  function loadLayoutWidths() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('ai-factory:layout-widths') || '{}');
+      return {
+        sidebar: Number(saved.sidebar) || DEFAULT_LAYOUT_WIDTHS.sidebar,
+        inspector: Number(saved.inspector) || DEFAULT_LAYOUT_WIDTHS.inspector,
+      };
+    } catch {
+      return { ...DEFAULT_LAYOUT_WIDTHS };
+    }
+  }
+
+  function applyLayoutWidths(widths) {
+    const sb = Math.min(480, Math.max(62, Math.round(widths.sidebar || DEFAULT_LAYOUT_WIDTHS.sidebar)));
+    const ins = Math.min(780, Math.max(48, Math.round(widths.inspector || DEFAULT_LAYOUT_WIDTHS.inspector)));
+    el.appShell.style.setProperty('--sidebar-width', `${sb}px`);
+    el.appShell.style.setProperty('--inspector-width', `${ins}px`);
+    el.sidebar.classList.toggle('is-compact', sb < 145);
+    el.inspector.classList.toggle('is-compact', ins < 185);
+    if (ins >= 220) {
+      state.lastExpandedInspectorWidth = ins;
+    }
+    return { sidebar: sb, inspector: ins };
+  }
+
+  function saveLayoutWidths(widths) {
+    try {
+      localStorage.setItem('ai-factory:layout-widths', JSON.stringify(widths));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function attachSplitter(splitterEl, side) {
+    if (!splitterEl) return;
+
+    splitterEl.addEventListener('dblclick', () => {
+      const current = loadLayoutWidths();
+      current[side] = DEFAULT_LAYOUT_WIDTHS[side];
+      const clamped = applyLayoutWidths(current);
+      saveLayoutWidths(clamped);
+      showToast(`Ancho de ${side === 'sidebar' ? 'proyectos' : 'artefactos'} restaurado.`);
+    });
+
+    splitterEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      splitterEl.setPointerCapture(e.pointerId);
+      splitterEl.classList.add('is-dragging');
+      document.body.classList.add('is-resizing');
+
+      const startX = e.clientX;
+      const startWidths = loadLayoutWidths();
+      let latest = { ...startWidths };
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX;
+        if (side === 'sidebar') {
+          latest.sidebar = startWidths.sidebar + dx;
+        } else {
+          latest.inspector = startWidths.inspector - dx;
+        }
+        latest = applyLayoutWidths(latest);
+      };
+
+      const onUp = () => {
+        splitterEl.classList.remove('is-dragging');
+        document.body.classList.remove('is-resizing');
+        splitterEl.removeEventListener('pointermove', onMove);
+        splitterEl.removeEventListener('pointerup', onUp);
+        splitterEl.removeEventListener('pointercancel', onUp);
+        saveLayoutWidths(latest);
+      };
+
+      splitterEl.addEventListener('pointermove', onMove);
+      splitterEl.addEventListener('pointerup', onUp);
+      splitterEl.addEventListener('pointercancel', onUp);
+    });
+  }
+
+  applyLayoutWidths(loadLayoutWidths());
+  attachSplitter(el.splitterLeft, 'sidebar');
+  attachSplitter(el.splitterRight, 'inspector');
 
   // Phase Select & Pipeline Stepper
   el.modeSelect.addEventListener('change', updatePipelineUI);
@@ -2178,6 +2647,13 @@
     }
   });
 
+  if (el.workspaceSearch) {
+    el.workspaceSearch.addEventListener('input', () => {
+      state.workspaceFilter = el.workspaceSearch.value;
+      renderWorkspaces();
+    });
+  }
+
   // Bootstrap
   if (/Win/i.test(navigator.platform || navigator.userAgent || '')) {
     el.btnPickOpenFolder.textContent = 'Explorador…';
@@ -2190,5 +2666,5 @@
   }
   applyTheme(state.theme);
   updatePipelineUI();
-  refreshWorkspaces().catch((err) => showToast(err.message));
+  loadServerConfig().then(() => refreshWorkspaces()).catch((err) => showToast(err.message));
 })();

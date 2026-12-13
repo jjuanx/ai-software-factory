@@ -153,6 +153,11 @@
         <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5Z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" fill="none"/>
       </symbol>
 
+      <symbol id="icon-settings" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8" fill="none"/>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
       <!-- 7 Pipeline Phase Icons -->
       <symbol id="icon-phase-discover" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.75" fill="none"/>
@@ -214,18 +219,28 @@
       </div>
 
       <div class="sidebar-actions">
-        <button class="btn btn-secondary btn-icon-label" id="btnNewProject">
+        <button class="btn btn-secondary btn-icon-label" id="btnNewProject" title="Crear nuevo proyecto">
           <svg width="15" height="15" aria-hidden="true"><use href="#icon-folder-plus"></use></svg>
           <span>Nuevo</span>
         </button>
-        <button class="btn btn-secondary btn-icon-label" id="btnOpenFolder">
+        <button class="btn btn-secondary btn-icon-label" id="btnOpenFolder" title="Abrir carpeta existente">
           <svg width="15" height="15" aria-hidden="true"><use href="#icon-folder"></use></svg>
           <span>Abrir…</span>
         </button>
       </div>
 
-      <div class="sidebar-section-label">
-        <span>Workspaces</span>
+      <div class="sidebar-section-label sidebar-section-row">
+        <span>Proyectos</span>
+        <span class="sidebar-count-pill" id="workspaceCount">0</span>
+      </div>
+      <div class="sidebar-search-wrap">
+        <input
+          type="search"
+          id="workspaceSearch"
+          class="sidebar-search"
+          placeholder="Filtrar proyectos o worktrees…"
+          aria-label="Filtrar proyectos o worktrees"
+        />
       </div>
       <div class="workspace-list" id="workspaceList" role="list">
         <div class="empty-hint">Cargando proyectos…</div>
@@ -245,6 +260,16 @@
         </div>
       </div>
     </aside>
+
+    <!-- Draggable Splitter: Sidebar <-> Main -->
+    <div
+      class="layout-splitter"
+      id="splitterLeft"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Redimensionar barra lateral (doble clic para restaurar)"
+      title="Arrastra para redimensionar · Doble clic para restaurar"
+    ></div>
 
     <!-- Center Main Studio -->
     <main class="main-area" id="dropZone">
@@ -300,6 +325,25 @@
         </div>
 
         <div class="topbar-right">
+          <div class="preset-quick-wrap" title="Patrón predefinido de modelos por fase">
+            <select id="presetQuickSelect" class="preset-quick-select" aria-label="Patrón predefinido de modelos">
+              <option value="pattern-a">Patrón A · Ahorro Claude</option>
+              <option value="pattern-b">Patrón B · Backend Crítico</option>
+              <option value="full-gemini">Full Gemini</option>
+              <option value="claude-heavy">Claude Heavy</option>
+              <option value="custom">Personalizado</option>
+            </select>
+          </div>
+
+          <button
+            class="icon-btn"
+            id="btnOpenSettings"
+            title="Configuración de patrones, modelos y carpetas raíz"
+            aria-label="Abrir configuración"
+          >
+            <svg width="16" height="16" aria-hidden="true"><use href="#icon-settings"></use></svg>
+          </button>
+
           <div class="active-engine-indicator" id="headerEngineChip" title="Motor activo de la fase seleccionada">
             <svg width="14" height="14" id="headerEngineIcon" aria-hidden="true"><use href="#icon-gemini"></use></svg>
             <span id="headerEngineLabel">Gemini AI Pro</span>
@@ -599,6 +643,16 @@
         </div>
       </footer>
     </main>
+
+    <!-- Draggable Splitter: Main <-> Inspector -->
+    <div
+      class="layout-splitter"
+      id="splitterRight"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Redimensionar panel de artefactos (doble clic para restaurar)"
+      title="Arrastra para redimensionar · Doble clic para restaurar"
+    ></div>
 
     <!-- Right Artifacts Inspector -->
     <aside class="inspector" id="inspector" aria-label="Inspector de artefactos">
@@ -904,6 +958,55 @@
       </form>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost modal-close" data-close="modalWorktrees">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Factory Settings (Presets, Phase Matrix & Project Roots) -->
+  <div class="modal-backdrop hidden" id="modalSettings" role="dialog" aria-modal="true" aria-labelledby="modalSettingsTitle">
+    <div class="modal modal-settings">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <svg width="18" height="18" aria-hidden="true"><use href="#icon-settings"></use></svg>
+          <h2 id="modalSettingsTitle">Configuración de AI Software Factory</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close="modalSettings" aria-label="Cerrar diálogo">
+          <svg width="16" height="16" aria-hidden="true"><use href="#icon-close"></use></svg>
+        </button>
+      </div>
+
+      <div class="settings-scroll">
+        <section class="settings-section">
+          <div class="settings-section-title">1. Patrón predefinido</div>
+          <p class="settings-section-sub">Selecciona un perfil para asignar automáticamente los modelos de las 7 fases. Luego puedes ajustar cualquier fase individualmente.</p>
+          <div class="preset-cards-grid" id="settingsPresetGrid"></div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-section-title">2. Modelos y esfuerzo por fase</div>
+          <div class="phase-matrix" id="settingsPhaseMatrix"></div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-section-title">3. Carpetas raíz de proyectos</div>
+          <p class="settings-section-sub">Rutas adicionales donde escanear repositorios Git (además de <code>C:\PROYECTOS</code> y carpetas estándar).</p>
+          <div class="roots-list" id="settingsRootsList"></div>
+          <div class="input-with-btn" style="margin-top:8px">
+            <input
+              type="text"
+              id="settingsNewRootInput"
+              class="text-input mono-input"
+              placeholder="Ej: D:\MisProyectos"
+            />
+            <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsPickRoot">Explorador…</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsAddRoot">Añadir</button>
+          </div>
+        </section>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost modal-close" data-close="modalSettings">Cancelar</button>
+        <button type="button" class="btn btn-prominent" id="btnSaveSettings">Guardar configuración</button>
       </div>
     </div>
   </div>
