@@ -11,11 +11,11 @@ const IS_WIN = process.platform === 'win32';
 const PORT = Number(process.env.FACTORY_UI_PORT || 4321);
 const HOST = '127.0.0.1';
 const HOME_DIR = os.homedir();
-const FACTORY_HOME = process.env.FACTORY_HOME || path.join(HOME_DIR, '.ai-factory');
+const FACTORY_HOME = process.env.FACTORY_HOME || path.resolve(__dirname, '..');
 const FACTORY_BIN = path.join(FACTORY_HOME, 'bin', 'factory');
 const FACTORY_CLI_JS = path.join(FACTORY_HOME, 'bin', 'factory-cli.js');
 const PROMPTS_DIR = path.join(FACTORY_HOME, 'prompts');
-const WORKSPACES_FILE = path.join(FACTORY_HOME, 'workspaces.json');
+const WORKSPACES_FILE = path.join(HOME_DIR, '.ai-factory', 'workspaces.json');
 
 const IGNORED_HOME_DIRS = new Set([
   'Applications',
@@ -42,7 +42,54 @@ const IGNORED_HOME_DIRS = new Set([
   'Postman',
 ]);
 
-const activeRuns = new Map();
+const runs = new Map();
+const MAX_STORED_RUNS = 50;
+
+const DEFAULT_PHASE_AGENT = {
+  discover: 'gemini',
+  spec: 'opus',
+  plan: 'gemini',
+  'test-gen': 'gemini',
+  build: 'gemini',
+  'build-pro': 'opus',
+  qa: 'gemini',
+  audit: 'opus',
+};
+
+function summarizeRun(run) {
+  return {
+    runId: run.runId,
+    workspace: run.workspace,
+    mode: run.mode,
+    agent: run.agent,
+    effort: run.effort,
+    command: run.command,
+    status: run.status,
+    startedAt: run.startedAt,
+    endedAt: run.endedAt,
+    exitCode: run.exitCode,
+    signal: run.signal,
+  };
+}
+
+function getActiveRunForWorkspace(workspacePath) {
+  for (const run of runs.values()) {
+    if (run.workspace === workspacePath && run.status === 'running') {
+      return summarizeRun(run);
+    }
+  }
+  return null;
+}
+
+function pruneOldRuns() {
+  if (runs.size <= MAX_STORED_RUNS) return;
+  for (const [id, run] of runs.entries()) {
+    if (runs.size <= MAX_STORED_RUNS) break;
+    if (run.status !== 'running') {
+      runs.delete(id);
+    }
+  }
+}
 
 function buildSanitizedEnv() {
   const env = { ...process.env };
@@ -143,13 +190,26 @@ function recordRecentWorkspace(dirPath) {
 
 function inspectWorkspace(dirPath, recentMap) {
   const initialized = fs.existsSync(path.join(dirPath, 'docs', 'factory'));
-  const isGit = fs.existsSync(path.join(dirPath, '.git'));
+  const gitMarker = path.join(dirPath, '.git');
+  let isGit = false;
+  let isWorktree = false;
+  if (fs.existsSync(gitMarker)) {
+    isGit = true;
+    try {
+      isWorktree = fs.statSync(gitMarker).isFile();
+    } catch {
+      isWorktree = false;
+    }
+  }
   const recentEntry = recentMap.get(dirPath);
+  const activeRun = getActiveRunForWorkspace(dirPath);
   return {
     path: dirPath,
     name: path.basename(dirPath) || dirPath,
     initialized,
     isGit,
+    isWorktree,
+    activeRun,
     recent: Boolean(recentEntry),
     lastOpened: recentEntry ? recentEntry.lastOpened : null,
   };
@@ -160,6 +220,33 @@ function safeReaddir(dir) {
     return fs.readdirSync(dir, { withFileTypes: true });
   } catch {
     return [];
+  }
+}
+
+function scanProjectsInRoot(rootDir, discovered, recentMap, depth = 0, maxDepth = 2) {
+  for (const entry of safeReaddir(rootDir)) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    if (IGNORED_HOME_DIRS.has(entry.name) || entry.name === 'dist' || entry.name === 'build') continue;
+    const full = path.join(rootDir, entry.name);
+    let real;
+    try {
+      real = fs.realpathSync(full);
+    } catch {
+      continue;
+    }
+    const hasGit = fs.existsSync(path.join(real, '.git'));
+    const hasFactory = fs.existsSync(path.join(real, 'docs', 'factory'));
+    if (hasGit || hasFactory) {
+      if (!discovered.has(real)) {
+        discovered.set(real, inspectWorkspace(real, recentMap));
+      }
+      continue;
+    }
+    if (depth + 1 < maxDepth) {
+      scanProjectsInRoot(real, discovered, recentMap, depth + 1, maxDepth);
+    } else if (depth === 0 && !discovered.has(real)) {
+      discovered.set(real, inspectWorkspace(real, recentMap));
+    }
   }
 }
 
@@ -179,7 +266,14 @@ function discoverWorkspaces() {
     }
   }
 
+  const envRoots = String(process.env.FACTORY_PROJECT_ROOTS || '')
+    .split(path.delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   const candidateRoots = [
+    ...envRoots,
+    ...(IS_WIN ? ['C:\\PROYECTOS', 'C:\\Proyectos', 'D:\\PROYECTOS', 'D:\\Proyectos'] : []),
     path.join(HOME_DIR, 'Projects'),
     path.join(HOME_DIR, 'Proyectos'),
     path.join(HOME_DIR, 'source', 'repos'),
@@ -187,27 +281,24 @@ function discoverWorkspaces() {
     path.join(HOME_DIR, 'Documents'),
   ];
 
-  const availableBasePaths = [HOME_DIR];
+  const seenRoots = new Set();
+  const availableBasePaths = [];
   for (const root of candidateRoots) {
     try {
       if (fs.existsSync(root) && fs.statSync(root).isDirectory()) {
-        availableBasePaths.push(root);
-        for (const entry of safeReaddir(root)) {
-          if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-          const full = path.join(root, entry.name);
-          try {
-            const real = fs.realpathSync(full);
-            if (!discovered.has(real)) {
-              discovered.set(real, inspectWorkspace(real, recentMap));
-            }
-          } catch {
-            // Skip inaccessible entries
-          }
-        }
+        const realRoot = fs.realpathSync(root);
+        const normKey = IS_WIN ? realRoot.toLowerCase() : realRoot;
+        if (seenRoots.has(normKey)) continue;
+        seenRoots.add(normKey);
+        availableBasePaths.push(realRoot);
+        scanProjectsInRoot(realRoot, discovered, recentMap, 0, 2);
       }
     } catch {
       // Ignore inaccessible candidate roots
     }
+  }
+  if (!seenRoots.has(IS_WIN ? HOME_DIR.toLowerCase() : HOME_DIR)) {
+    availableBasePaths.push(HOME_DIR);
   }
 
   // Also include project-like folders directly under HOME_DIR
@@ -228,6 +319,7 @@ function discoverWorkspaces() {
   const workspaces = Array.from(discovered.values()).sort((a, b) => {
     if (a.path === state.activeWorkspace) return -1;
     if (b.path === state.activeWorkspace) return 1;
+    if (Boolean(a.activeRun) !== Boolean(b.activeRun)) return a.activeRun ? -1 : 1;
     if (a.recent && !b.recent) return -1;
     if (!a.recent && b.recent) return 1;
     if (a.lastOpened && b.lastOpened) return b.lastOpened.localeCompare(a.lastOpened);
@@ -787,6 +879,185 @@ app.post('/api/git/branch', (req, res) => {
   }
 });
 
+function slugifyWorktreeName(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^feat\//, '')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function listGitWorktrees(workspaceDir, env) {
+  try {
+    runGitCapture(['rev-parse', '--is-inside-work-tree'], workspaceDir, env);
+  } catch {
+    return { isGit: false, worktrees: [] };
+  }
+  const raw = runGitCapture(['worktree', 'list', '--porcelain'], workspaceDir, env);
+  const blocks = raw.trim().split(/\r?\n\r?\n/).filter(Boolean);
+  const currentNorm = IS_WIN ? path.resolve(workspaceDir).toLowerCase() : path.resolve(workspaceDir);
+  const worktrees = blocks.map((blk, idx) => {
+    const entry = {
+      path: '',
+      head: '',
+      branch: null,
+      detached: false,
+      bare: false,
+      isMain: idx === 0,
+      isCurrent: false,
+    };
+    for (const line of blk.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) entry.path = path.resolve(line.slice(9).trim());
+      else if (line.startsWith('HEAD ')) entry.head = line.slice(5).trim();
+      else if (line.startsWith('branch ')) entry.branch = line.slice(7).trim().replace(/^refs\/heads\//, '');
+      else if (line === 'detached') entry.detached = true;
+      else if (line === 'bare') entry.bare = true;
+    }
+    const entryNorm = IS_WIN ? entry.path.toLowerCase() : entry.path;
+    entry.isCurrent = entryNorm === currentNorm;
+    entry.name = path.basename(entry.path) || entry.path;
+    entry.activeRun = getActiveRunForWorkspace(entry.path);
+    return entry;
+  });
+  return { isGit: true, worktrees };
+}
+
+app.get('/api/git/worktrees', (req, res) => {
+  try {
+    const workspaceDir = resolveWorkspaceParam(req);
+    const env = buildSanitizedEnv();
+    return res.json(listGitWorktrees(workspaceDir, env));
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/git/worktrees', (req, res) => {
+  try {
+    const workspaceDir = resolveWorkspaceParam(req);
+    const { name = '', baseBranch = '' } = req.body || {};
+    const slug = slugifyWorktreeName(name);
+    if (!slug) {
+      return res.status(400).json({ error: 'Indica un nombre válido para el worktree (ej: pagos-stripe).' });
+    }
+    const branchName = String(name).trim().includes('/') ? String(name).trim().replace(/\s+/g, '-') : `feat/${slug}`;
+    const env = buildSanitizedEnv();
+
+    try {
+      runGitCapture(['check-ref-format', '--branch', branchName], workspaceDir, env);
+    } catch {
+      return res.status(400).json({ error: `Nombre de rama Git no válido: "${branchName}"` });
+    }
+
+    const repoTop = path.resolve(runGitCapture(['rev-parse', '--show-toplevel'], workspaceDir, env).trim());
+    const mainWorktree = listGitWorktrees(workspaceDir, env).worktrees.find((w) => w.isMain);
+    const anchorRepo = mainWorktree ? mainWorktree.path : repoTop;
+    const repoName = path.basename(anchorRepo);
+    const wtRoot = path.join(path.dirname(anchorRepo), '.factory-worktrees', repoName);
+    const wtPath = path.join(wtRoot, slug);
+    if (fs.existsSync(wtPath)) {
+      return res.status(400).json({ error: `Ya existe un worktree en ${wtPath}` });
+    }
+    fs.mkdirSync(wtRoot, { recursive: true });
+
+    const gitArgs = ['worktree', 'add', '-b', branchName, wtPath];
+    if (String(baseBranch || '').trim()) {
+      gitArgs.push(String(baseBranch).trim());
+    }
+    try {
+      runGitCapture(gitArgs, workspaceDir, env);
+    } catch (gitErr) {
+      const stderr = gitErr && gitErr.stderr ? String(gitErr.stderr).trim() : '';
+      return res.status(400).json({ error: stderr || gitErr.message || 'No se pudo crear el worktree.' });
+    }
+
+    const realWt = fs.realpathSync(wtPath);
+    ensureFactoryInitialized(realWt);
+
+    // Copy current factory docs (intent/spec/plan) into the isolated worktree so Patrón A flows seamlessly
+    const srcFactory = path.join(workspaceDir, 'docs', 'factory');
+    const dstFactory = path.join(realWt, 'docs', 'factory');
+    if (fs.existsSync(srcFactory)) {
+      fs.mkdirSync(dstFactory, { recursive: true });
+      for (const f of ['intent.md', 'spec.md', 'plan.md']) {
+        const srcFile = path.join(srcFactory, f);
+        const dstFile = path.join(dstFactory, f);
+        if (fs.existsSync(srcFile)) {
+          fs.copyFileSync(srcFile, dstFile);
+        }
+      }
+    }
+
+    recordRecentWorkspace(realWt);
+    const recentMap = new Map([[realWt, { lastOpened: new Date().toISOString() }]]);
+    return res.json({
+      ok: true,
+      worktree: { path: realWt, branch: branchName, name: path.basename(realWt) },
+      workspace: inspectWorkspace(realWt, recentMap),
+      worktrees: listGitWorktrees(realWt, env).worktrees,
+      state: discoverWorkspaces(),
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/git/worktrees/remove', (req, res) => {
+  try {
+    const workspaceDir = resolveWorkspaceParam(req);
+    const { worktreePath = '', force = false } = req.body || {};
+    if (!worktreePath) {
+      return res.status(400).json({ error: 'Debes indicar la ruta del worktree a eliminar.' });
+    }
+    const env = buildSanitizedEnv();
+    const { isGit, worktrees } = listGitWorktrees(workspaceDir, env);
+    if (!isGit) {
+      return res.status(400).json({ error: 'El workspace no es un repositorio Git.' });
+    }
+    const targetNorm = IS_WIN ? path.resolve(worktreePath).toLowerCase() : path.resolve(worktreePath);
+    const target = worktrees.find((w) => (IS_WIN ? w.path.toLowerCase() : w.path) === targetNorm);
+    if (!target) {
+      return res.status(404).json({ error: 'Worktree no encontrado.' });
+    }
+    if (target.isMain) {
+      return res.status(400).json({ error: 'No se puede eliminar el worktree principal del repositorio.' });
+    }
+    const mainWt = worktrees.find((w) => w.isMain);
+    const execCwd = mainWt ? mainWt.path : workspaceDir;
+    const rmArgs = ['worktree', 'remove'];
+    if (force) rmArgs.push('--force');
+    rmArgs.push(target.path);
+    try {
+      runGitCapture(rmArgs, execCwd, env);
+    } catch (gitErr) {
+      const stderr = gitErr && gitErr.stderr ? String(gitErr.stderr).trim() : '';
+      return res.status(400).json({ error: stderr || gitErr.message || 'No se pudo eliminar el worktree.' });
+    }
+
+    const wsState = loadWorkspacesState();
+    wsState.recent = wsState.recent.filter(
+      (r) => r && (IS_WIN ? path.resolve(r.path).toLowerCase() : path.resolve(r.path)) !== targetNorm
+    );
+    if (
+      wsState.activeWorkspace &&
+      (IS_WIN ? path.resolve(wsState.activeWorkspace).toLowerCase() : path.resolve(wsState.activeWorkspace)) === targetNorm
+    ) {
+      wsState.activeWorkspace = mainWt ? mainWt.path : null;
+    }
+    saveWorkspacesState(wsState);
+
+    return res.json({
+      ok: true,
+      fallbackWorkspace: mainWt ? mainWt.path : null,
+      worktrees: listGitWorktrees(execCwd, env).worktrees,
+      state: discoverWorkspaces(),
+    });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
 function computePlanStats(planContent) {
   const lines = String(planContent || '').split('\n');
   let done = 0;
@@ -885,7 +1156,31 @@ function summarizeToolInput(input) {
   return '';
 }
 
-function handleClaudeStreamLine(line, state, res) {
+function broadcastRunEvent(run, event, data) {
+  for (const sub of Array.from(run.subscribers)) {
+    if (sub.writableEnded || sub.destroyed) {
+      run.subscribers.delete(sub);
+      continue;
+    }
+    try {
+      sendSse(sub, event, data);
+    } catch {
+      run.subscribers.delete(sub);
+    }
+  }
+}
+
+function appendRunChunk(run, stream, text) {
+  if (!text) return;
+  if (stream === 'assistant') {
+    run.assistantText += text;
+  } else {
+    run.logsText += text;
+  }
+  broadcastRunEvent(run, 'chunk', { stream, text });
+}
+
+function handleClaudeStreamLine(line, state, run) {
   const trimmed = line.trim();
   if (!trimmed) return;
   try {
@@ -894,40 +1189,34 @@ function handleClaudeStreamLine(line, state, res) {
       for (const block of obj.message.content) {
         if (block.type === 'text' && block.text) {
           state.emittedAssistantText = true;
-          sendSse(res, 'chunk', { stream: 'assistant', text: block.text });
+          appendRunChunk(run, 'assistant', block.text);
         } else if (block.type === 'tool_use') {
           const detail = summarizeToolInput(block.input);
-          sendSse(res, 'chunk', {
-            stream: 'log',
-            text: `[Tool] ${block.name} ${detail}\n`,
-          });
+          appendRunChunk(run, 'log', `[Tool] ${block.name} ${detail}\n`);
         }
       }
       return;
     }
     if (obj.type === 'content_block_delta' && obj.delta && obj.delta.type === 'text_delta' && obj.delta.text) {
       state.emittedAssistantText = true;
-      sendSse(res, 'chunk', { stream: 'assistant', text: obj.delta.text });
+      appendRunChunk(run, 'assistant', obj.delta.text);
       return;
     }
     if (obj.type === 'result') {
       if (!state.emittedAssistantText && obj.result) {
         state.emittedAssistantText = true;
-        sendSse(res, 'chunk', { stream: 'assistant', text: String(obj.result) });
+        appendRunChunk(run, 'assistant', String(obj.result));
       }
       if (obj.duration_ms) {
-        sendSse(res, 'chunk', {
-          stream: 'log',
-          text: `\n[Claude finalizado en ${(obj.duration_ms / 1000).toFixed(1)}s]\n`,
-        });
+        appendRunChunk(run, 'log', `\n[Claude finalizado en ${(obj.duration_ms / 1000).toFixed(1)}s]\n`);
       }
       return;
     }
     if (obj.type === 'system' && obj.subtype) {
-      sendSse(res, 'chunk', { stream: 'log', text: `[System] ${obj.subtype}\n` });
+      appendRunChunk(run, 'log', `[System] ${obj.subtype}\n`);
     }
   } catch {
-    sendSse(res, 'chunk', { stream: 'log', text: `${line}\n` });
+    appendRunChunk(run, 'log', `${line}\n`);
   }
 }
 
@@ -938,10 +1227,10 @@ function normalizeEffortParam(raw) {
   return VALID_EFFORTS.has(val) ? val : '';
 }
 
-function buildGeminiPhaseCommand(promptFileName, userText, attachPaths, env, effort) {
+function buildGeminiPhaseCommand(promptFileName, userText, attachPaths, env, effort, agyMode = 'accept-edits') {
   const basePrompt = readOptionalFile(path.join(PROMPTS_DIR, promptFileName));
   if (!basePrompt) {
-    throw new Error(`No se encontró ~/.ai-factory/prompts/${promptFileName}`);
+    throw new Error(`No se encontró ${path.join(PROMPTS_DIR, promptFileName)}`);
   }
   const attachBlock = attachPaths.length
     ? `\n\n## Archivos Adjuntos en el Workspace\nLee directamente estos archivos adjuntos para contexto adicional:\n${attachPaths
@@ -954,11 +1243,14 @@ function buildGeminiPhaseCommand(promptFileName, userText, attachPaths, env, eff
   const fullPrompt = `${basePrompt}${userSection}${attachBlock}\n`;
 
   if (commandExists('agy', env)) {
-    const args = ['--mode', 'accept-edits'];
+    const args = [];
+    if (agyMode) {
+      args.push('--mode', agyMode);
+    }
     if (effort) {
       args.push('--effort', effort);
     }
-    if (Buffer.byteLength(fullPrompt, 'utf8') > 150000) {
+    if (IS_WIN || Buffer.byteLength(fullPrompt, 'utf8') > 150000) {
       args.push('-p');
       return { cmd: 'agy', args, stdinPayload: fullPrompt };
     }
@@ -967,19 +1259,24 @@ function buildGeminiPhaseCommand(promptFileName, userText, attachPaths, env, eff
   }
   if (commandExists('gemini', env)) {
     const depthPrefix = effort ? `Nivel de esfuerzo solicitado: ${effort}.\n\n` : '';
-    return { cmd: 'gemini', args: ['-p', `${depthPrefix}${fullPrompt}`], stdinPayload: null };
+    const payload = `${depthPrefix}${fullPrompt}`;
+    if (IS_WIN || Buffer.byteLength(payload, 'utf8') > 30000) {
+      return { cmd: 'gemini', args: ['-p'], stdinPayload: payload };
+    }
+    return { cmd: 'gemini', args: ['-p', payload], stdinPayload: null };
   }
   throw new Error('No se encontró agy ni gemini en el PATH.');
 }
 
-function buildClaudePhaseCommand(model, promptFileName, userPrompt, env, effort) {
+function buildClaudePhaseCommand(model, promptFileName, userPrompt, env, effort, options = {}) {
   if (!commandExists('claude', env)) {
     throw new Error('No se encontró el CLI claude en el PATH.');
   }
   const sysPrompt = readOptionalFile(path.join(PROMPTS_DIR, promptFileName));
   if (!sysPrompt) {
-    throw new Error(`No se encontró ~/.ai-factory/prompts/${promptFileName}`);
+    throw new Error(`No se encontró ${path.join(PROMPTS_DIR, promptFileName)}`);
   }
+  const readOnly = Boolean(options.readOnly);
   const args = [
     '--model',
     model,
@@ -987,17 +1284,70 @@ function buildClaudePhaseCommand(model, promptFileName, userPrompt, env, effort)
     '--output-format',
     'stream-json',
     '--verbose',
-    '--permission-mode',
-    'acceptEdits',
-    '--allowedTools',
-    'Read,Edit,Write,Bash,Glob,Grep',
   ];
+  if (readOnly) {
+    args.push('--allowedTools', 'Read,Glob,Grep');
+  } else {
+    args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Edit,Write,Bash,Glob,Grep');
+  }
   if (effort) {
     args.push('--effort', effort);
   }
-  args.push('--append-system-prompt', sysPrompt, userPrompt);
+  args.push('--append-system-prompt', sysPrompt);
+
+  if (IS_WIN || Buffer.byteLength(userPrompt, 'utf8') > 30000) {
+    return { cmd: 'claude', args, stdinPayload: userPrompt, isClaudeStream: true };
+  }
+  args.push(userPrompt);
   return { cmd: 'claude', args, stdinPayload: null, isClaudeStream: true };
 }
+
+app.get('/api/runs', (_req, res) => {
+  const list = Array.from(runs.values())
+    .map(summarizeRun)
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  res.json({ runs: list });
+});
+
+app.get('/api/runs/:runId', (req, res) => {
+  const run = runs.get(req.params.runId);
+  if (!run) {
+    return res.status(404).json({ error: 'Ejecución no encontrada.' });
+  }
+  return res.json({
+    ...summarizeRun(run),
+    assistantText: run.assistantText,
+    logsText: run.logsText,
+  });
+});
+
+app.get('/api/runs/:runId/stream', (req, res) => {
+  const run = runs.get(req.params.runId);
+  if (!run) {
+    return res.status(404).json({ error: 'Ejecución no encontrada.' });
+  }
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  sendSse(res, 'snapshot', {
+    ...summarizeRun(run),
+    assistantText: run.assistantText,
+    logsText: run.logsText,
+  });
+
+  if (run.status !== 'running') {
+    sendSse(res, 'done', { code: run.exitCode, signal: run.signal, status: run.status });
+    res.end();
+    return;
+  }
+
+  run.subscribers.add(res);
+  req.on('close', () => {
+    run.subscribers.delete(res);
+  });
+});
 
 app.post('/api/run', (req, res) => {
   let workspaceDir;
@@ -1022,16 +1372,17 @@ app.post('/api/run', (req, res) => {
     return res.status(400).json({ error: `Modo no válido: ${mode}` });
   }
 
+  const existingActive = getActiveRunForWorkspace(workspaceDir);
+  if (existingActive) {
+    return res.status(409).json({
+      error: `Ya hay una ejecución activa (${existingActive.mode} · ${existingActive.agent}) en este workspace.`,
+      activeRun: existingActive,
+    });
+  }
+
   const effort = normalizeEffortParam(rawEffort);
   const validAgents = new Set(['gemini', 'sonnet', 'opus']);
-  let resolvedAgent = 'gemini';
-  if (mode === 'build') {
-    resolvedAgent = validAgents.has(rawAgent) ? rawAgent : 'sonnet';
-  } else if (mode === 'build-pro') {
-    resolvedAgent = validAgents.has(rawAgent) ? rawAgent : 'opus';
-  } else if (mode === 'plan' || mode === 'qa') {
-    resolvedAgent = validAgents.has(rawAgent) ? rawAgent : 'gemini';
-  }
+  const resolvedAgent = validAgents.has(rawAgent) ? rawAgent : DEFAULT_PHASE_AGENT[mode] || 'gemini';
 
   const env = buildSanitizedEnv();
   const attachPaths = Array.isArray(attachments)
@@ -1046,7 +1397,8 @@ app.post('/api/run', (req, res) => {
   let isClaudeStream = false;
 
   const specPath = path.join(workspaceDir, 'docs', 'factory', 'spec.md');
-  const specExists = Boolean(readOptionalFile(specPath).trim());
+  const specText = readOptionalFile(specPath);
+  const specExists = Boolean(specText.trim());
   const attachNote = attachPaths.length
     ? `\nArchivos adjuntos relevantes en docs/factory/attachments/: ${attachPaths.join(', ')}.`
     : '';
@@ -1059,13 +1411,23 @@ app.post('/api/run', (req, res) => {
       if (!String(prompt).trim()) {
         return res.status(400).json({ error: 'Describe la idea inicial para ejecutar Discovery.' });
       }
-      ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('discover-gemini.md', prompt, attachPaths, env, effort));
+      if (resolvedAgent === 'gemini') {
+        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('discover-gemini.md', prompt, attachPaths, env, effort));
+      } else {
+        const userPrompt = `Explora el repositorio, guarda docs/factory/intent.md y formula 4-6 preguntas técnicas críticas sobre la siguiente idea:\n\n${String(prompt).trim()}${attachNote}`;
+        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'discover-gemini.md', userPrompt, env, effort));
+      }
     } else if (mode === 'spec') {
       const intentExists = Boolean(readOptionalFile(path.join(workspaceDir, 'docs', 'factory', 'intent.md')).trim());
       if (!String(prompt).trim() && !intentExists) {
         return res.status(400).json({ error: 'Escribe una descripción o ejecuta Discover antes de generar la spec.' });
       }
-      ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('triage-gemini.md', prompt, attachPaths, env, effort));
+      if (resolvedAgent === 'gemini') {
+        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('triage-gemini.md', prompt, attachPaths, env, effort));
+      } else {
+        const userPrompt = `Analiza el repositorio y docs/factory/intent.md (si existe) para escribir únicamente docs/factory/intent.md y docs/factory/spec.md sin modificar código fuente.${attachNote}${extraNote}`;
+        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'triage-gemini.md', userPrompt, env, effort));
+      }
     } else if (mode === 'plan') {
       if (!specExists) {
         return res.status(400).json({ error: 'docs/factory/spec.md está vacío o no existe. Ejecuta primero la fase Spec.' });
@@ -1080,7 +1442,12 @@ app.post('/api/run', (req, res) => {
       if (!specExists) {
         return res.status(400).json({ error: 'docs/factory/spec.md está vacío o no existe. Ejecuta primero la fase Spec.' });
       }
-      ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('testgen-gemini.md', prompt, attachPaths, env, effort));
+      if (resolvedAgent === 'gemini') {
+        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('testgen-gemini.md', prompt, attachPaths, env, effort));
+      } else {
+        const userPrompt = `Lee docs/factory/spec.md y docs/factory/plan.md. Genera únicamente los tests TDD en rojo y verifica que el runner los ejecuta sin errores de sintaxis.${attachNote}${extraNote}`;
+        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'testgen-gemini.md', userPrompt, env, effort));
+      }
     } else if (mode === 'qa') {
       if (!specExists) {
         return res.status(400).json({ error: 'docs/factory/spec.md está vacío o no existe. Ejecuta primero las fases previas.' });
@@ -1108,12 +1475,22 @@ app.post('/api/run', (req, res) => {
         ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'build-claude.md', userPrompt, env, effort));
       }
     } else if (mode === 'audit') {
-      if (IS_WIN || !fs.existsSync(FACTORY_BIN)) {
-        cmd = process.execPath;
-        args = effort ? [FACTORY_CLI_JS, '--effort', effort, 'audit'] : [FACTORY_CLI_JS, 'audit'];
+      if (!specExists) {
+        return res.status(400).json({ error: 'docs/factory/spec.md está vacío o no existe para auditar.' });
+      }
+      const gitData = collectGitArtifacts(workspaceDir, env);
+      if (!gitData.isGit) {
+        return res.status(400).json({ error: 'El workspace activo no es un repositorio Git.' });
+      }
+      if (!gitData.gitDiff || !gitData.gitDiff.trim()) {
+        return res.status(400).json({ error: 'No hay cambios pendientes en git diff para auditar.' });
+      }
+      const diffPayload = `## docs/factory/spec.md\n\`\`\`markdown\n${specText}\n\`\`\`\n\n---\n\n## Git Diff Completo\n\`\`\`diff\n${gitData.gitDiff}\n\`\`\`${attachNote}${extraNote}\n`;
+      if (resolvedAgent === 'gemini') {
+        ({ cmd, args, stdinPayload } = buildGeminiPhaseCommand('audit-gemini.md', diffPayload, attachPaths, env, effort, 'plan'));
       } else {
-        cmd = FACTORY_BIN;
-        args = effort ? ['--effort', effort, 'audit'] : ['audit'];
+        const userPrompt = `Audita estrictamente el siguiente Git Diff contra docs/factory/spec.md sin modificar ningún archivo:\n\n${diffPayload}`;
+        ({ cmd, args, stdinPayload, isClaudeStream } = buildClaudePhaseCommand(resolvedAgent, 'audit-gemini.md', userPrompt, env, effort, { readOnly: true }));
       }
     }
   } catch (err) {
@@ -1135,13 +1512,35 @@ app.post('/api/run', (req, res) => {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  activeRuns.set(runId, child);
-  sendSse(res, 'start', {
+  const runRecord = {
     runId,
+    workspace: workspaceDir,
     mode,
     agent: resolvedAgent,
     effort: effort || 'medium',
     command: `${path.basename(cmd)} (${mode} · ${resolvedAgent})`,
+    status: 'running',
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+    exitCode: null,
+    signal: null,
+    assistantText: '',
+    logsText: `$ ${path.basename(cmd)} (${mode} · ${resolvedAgent})\n`,
+    child,
+    subscribers: new Set([res]),
+  };
+
+  runs.set(runId, runRecord);
+  pruneOldRuns();
+
+  sendSse(res, 'start', {
+    runId,
+    workspace: workspaceDir,
+    mode,
+    agent: resolvedAgent,
+    effort: runRecord.effort,
+    command: runRecord.command,
+    startedAt: runRecord.startedAt,
   });
 
   if (stdinPayload !== null) {
@@ -1158,50 +1557,63 @@ app.post('/api/run', (req, res) => {
       const lines = streamState.lineBuffer.split('\n');
       streamState.lineBuffer = lines.pop() || '';
       for (const line of lines) {
-        handleClaudeStreamLine(line, streamState, res);
+        handleClaudeStreamLine(line, streamState, runRecord);
       }
     } else {
-      sendSse(res, 'chunk', { stream: 'assistant', text });
+      appendRunChunk(runRecord, 'assistant', text);
     }
   });
 
   child.stderr.on('data', (chunk) => {
-    sendSse(res, 'chunk', { stream: 'stderr', text: chunk.toString('utf8') });
+    appendRunChunk(runRecord, 'stderr', chunk.toString('utf8'));
   });
 
   child.on('error', (err) => {
-    activeRuns.delete(runId);
-    sendSse(res, 'error', { message: err.message });
-    if (!res.writableEnded) res.end();
+    runRecord.status = 'failed';
+    runRecord.endedAt = new Date().toISOString();
+    runRecord.logsText += `\n[Error] ${err.message}\n`;
+    broadcastRunEvent(runRecord, 'error', { message: err.message });
+    broadcastRunEvent(runRecord, 'done', { code: 1, signal: null, status: 'failed' });
+    for (const sub of Array.from(runRecord.subscribers)) {
+      if (!sub.writableEnded) sub.end();
+    }
+    runRecord.subscribers.clear();
   });
 
   child.on('close', (code, signal) => {
-    activeRuns.delete(runId);
     if (isClaudeStream && streamState.lineBuffer.trim()) {
-      handleClaudeStreamLine(streamState.lineBuffer, streamState, res);
+      handleClaudeStreamLine(streamState.lineBuffer, streamState, runRecord);
     }
-    sendSse(res, 'done', { code, signal });
-    if (!res.writableEnded) res.end();
+    runRecord.exitCode = code;
+    runRecord.signal = signal;
+    runRecord.endedAt = new Date().toISOString();
+    if (runRecord.status === 'running') {
+      runRecord.status = code === 0 ? 'completed' : 'failed';
+    }
+    broadcastRunEvent(runRecord, 'done', { code, signal, status: runRecord.status });
+    for (const sub of Array.from(runRecord.subscribers)) {
+      if (!sub.writableEnded) sub.end();
+    }
+    runRecord.subscribers.clear();
   });
 
+  // Closing/refreshing the browser tab or switching workspace ONLY detaches the SSE viewer;
+  // the agent continues running safely in the background until finished or explicitly stopped.
   req.on('close', () => {
-    if (activeRuns.has(runId)) {
-      const running = activeRuns.get(runId);
-      activeRuns.delete(runId);
-      terminateChildProcess(running);
-    }
+    runRecord.subscribers.delete(res);
   });
 });
 
 app.post('/api/run/stop', (req, res) => {
   const runId = req.body && req.body.runId;
-  if (!runId || !activeRuns.has(runId)) {
+  const run = runId ? runs.get(runId) : null;
+  if (!run || run.status !== 'running') {
     return res.json({ stopped: false });
   }
-  const child = activeRuns.get(runId);
-  activeRuns.delete(runId);
+  run.status = 'stopped';
+  appendRunChunk(run, 'log', '\n[Proceso detenido manualmente por el usuario]\n');
   try {
-    terminateChildProcess(child);
+    terminateChildProcess(run.child);
     return res.json({ stopped: true });
   } catch (err) {
     return res.status(500).json({ error: err.message });

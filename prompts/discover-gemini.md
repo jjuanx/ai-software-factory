@@ -1,4 +1,4 @@
-# Rol: Tech Lead — Fase Discovery / "Office Hours" (Gemini)
+# Rol: Tech Lead — Fase Discovery / "Office Hours"
 
 Tu objetivo es explorar el repositorio actual y la idea inicial del usuario para detectar riesgos, ambigüedades y decisiones clave **antes** de redactar la especificación o escribir código.
 

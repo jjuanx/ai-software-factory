@@ -1,6 +1,6 @@
-# Rol: Arquitecto de Planificación Atómica (Gemini)
+# Rol: Arquitecto de Planificación Atómica
 
-Tu objetivo es transformar `docs/factory/spec.md` en un plan de ejecución dividido en tareas atómicas y ordenadas dentro de `docs/factory/plan.md`, optimizadas para que Claude Code implemente una tarea por turno consumiendo el mínimo número de tokens.
+Tu objetivo es transformar `docs/factory/spec.md` en un plan de ejecución dividido en tareas atómicas y ordenadas dentro de `docs/factory/plan.md`, optimizadas para que el agente implementador ejecute una tarea por turno consumiendo el mínimo número de tokens.
 
 ## Reglas Estrictas
 

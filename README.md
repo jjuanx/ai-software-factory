@@ -2,15 +2,20 @@
 
 Orquestador multi-agente local (**Gemini AI Pro** + **Claude Code Sonnet / Opus**) con CLI e interfaz web de estudio (`http://localhost:4321`), compatible de forma nativa con **Windows 10/11** y **macOS / Linux**.
 
-Diseñado para trabajar mediante **suscripciones OAuth** (sin consumir claves de API de pago por uso) siguiendo un pipeline quirúrgico de **7 fases TDD**:
+Diseñado para trabajar mediante **suscripciones OAuth** (sin consumir claves de API de pago por uso) siguiendo un pipeline quirúrgico de **7 fases TDD con soporte multi-motor en todas las fases** (por defecto **Patrón A**: *Opus en Spec & Audit*, *Gemini Neon en Build*):
 
-1. **Discover** (`intent.md`) — Exploración inicial y preguntas críticas con Gemini.
-2. **Spec** (`spec.md`) — Arquitectura, contratos y criterios verificables.
-3. **Plan Atómico** (`plan.md`) — Tareas pequeñas `[ ]` numeradas (Gemini / Sonnet / Opus).
-4. **Tests TDD** — Generación de tests iniciales en rojo antes de implementar.
-5. **Build Multi-Motor** — Implementación quirúrgica tarea por tarea eligiendo **Gemini (AI Pro)**, **Claude Sonnet** o **Claude Opus**.
-6. **QA Funcional** (`qa-report.md`) — Verificación end-to-end (Gemini / Sonnet / Opus).
-7. **Audit Final** — Auditoría estricta de `git diff` contra `spec.md`.
+1. **Discover** (`intent.md`) — Exploración inicial y preguntas críticas (`gemini` por defecto, configurable).
+2. **Spec** (`spec.md`) — Arquitectura, contratos y criterios verificables (`opus` por defecto).
+3. **Plan Atómico** (`plan.md`) — Tareas pequeñas `[ ]` numeradas (`gemini` / `sonnet` / `opus`).
+4. **Tests TDD** — Generación de tests iniciales en rojo antes de implementar (`gemini` / `sonnet` / `opus`).
+5. **Build Multi-Motor** — Implementación quirúrgica tarea por tarea (`gemini` por defecto, o `sonnet` / `opus`).
+6. **QA Funcional** (`qa-report.md`) — Verificación end-to-end (`gemini` / `sonnet` / `opus`).
+7. **Audit Final** — Auditoría independiente (solo lectura) de `git diff` contra `spec.md` (`opus` por defecto).
+
+### Características extra para trabajo multi-proyecto
+- **Ejecuciones persistentes en segundo plano:** cambiar de proyecto o recargar la pestaña **no detiene al agente**; el sidebar muestra un indicador en vivo y puedes reconectarte al stream en cualquier momento.
+- **Git Worktrees aislados:** crea y elimina `git worktree` desde la barra superior (o `factory worktree add <nombre>`) para ejecutar tickets en paralelo heredando `intent.md`, `spec.md` y `plan.md`.
+- **Auto-descubrimiento inteligente:** escanea `C:\PROYECTOS`, `~/Projects`, `~/Proyectos` (hasta 2 niveles de profundidad) y soporta la variable `FACTORY_PROJECT_ROOTS`.
 
 ---
 

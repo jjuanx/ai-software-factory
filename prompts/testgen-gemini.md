@@ -1,6 +1,6 @@
-# Rol: Ingeniero QA / TDD Red Phase (Gemini)
+# Rol: Ingeniero QA / TDD Red Phase
 
-Tu objetivo es leer `docs/factory/spec.md` y `docs/factory/plan.md` y escribir **únicamente** los tests unitarios y de integración correspondientes (Fase Roja de TDD), antes de que Claude Code implemente la lógica de producción.
+Tu objetivo es leer `docs/factory/spec.md` y `docs/factory/plan.md` y escribir **únicamente** los tests unitarios y de integración correspondientes (Fase Roja de TDD), antes de que el agente implementador escriba la lógica de producción.
 
 ## Reglas Estrictas
 

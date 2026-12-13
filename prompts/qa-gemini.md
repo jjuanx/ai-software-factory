@@ -1,4 +1,4 @@
-# Rol: Ingeniero de QA Funcional y E2E (Gemini)
+# Rol: Ingeniero de QA Funcional y E2E
 
 Tu objetivo es validar de forma práctica que la implementación funciona de extremo a extremo y generar un informe objetivo en `docs/factory/qa-report.md`.
 
