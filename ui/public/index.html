@@ -358,6 +358,19 @@
             <svg width="16" height="16" id="themeToggleIcon" aria-hidden="true"><use href="#icon-sun"></use></svg>
           </button>
 
+          <button
+            class="btn btn-ghost btn-sm btn-icon-label"
+            id="btnToggleSplit"
+            title="Activar/desactivar vista dividida (2 proyectos o worktrees en paralelo)"
+            aria-label="Alternar vista dividida"
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.35"/>
+              <path d="M8 2.5V13.5" stroke="currentColor" stroke-width="1.35"/>
+            </svg>
+            <span>Split</span>
+          </button>
+
           <button class="btn btn-ghost btn-sm btn-icon-label" id="btnClearChat" title="Limpiar historial de este proyecto">
             <svg width="14" height="14" aria-hidden="true"><use href="#icon-trash"></use></svg>
             <span>Limpiar</span>
@@ -456,16 +469,30 @@
           </button>
         </div>
 
-        <button class="btn btn-tinted btn-sm" id="btnNextPhase" title="Avanzar a la siguiente fase recomendada">
-          <span>Siguiente fase</span>
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M3.5 8H12.5M8.5 4L12.5 8L8.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
+        <div class="pipeline-actions">
+          <button
+            type="button"
+            class="btn-autopilot"
+            id="btnAutopilotToggle"
+            title="Encadena fases automáticamente parando en los puntos de control configurados"
+          >
+            <span class="autopilot-dot" aria-hidden="true"></span>
+            <span id="btnAutopilotLabel">Autopilot</span>
+          </button>
+          <button class="btn btn-tinted btn-sm" id="btnNextPhase" title="Avanzar a la siguiente fase recomendada">
+            <span>Siguiente fase</span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3.5 8H12.5M8.5 4L12.5 8L8.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
       </div>
 
-      <!-- Chat Stream -->
-      <section class="chat-messages" id="chatMessages" aria-live="polite">
+      <!-- Multi-Pane Workspace Area (Single or Split View 2x1) -->
+      <div class="workspace-panes" id="workspacePanes">
+        <div class="studio-pane pane-primary" id="panePrimary">
+          <!-- Chat Stream -->
+          <section class="chat-messages" id="chatMessages" aria-live="polite">
         <div class="welcome-card" id="welcomeCard">
           <div class="welcome-hero">
             <div class="welcome-logo-cluster">
@@ -642,6 +669,78 @@
           </div>
         </div>
       </footer>
+        </div>
+
+        <!-- Draggable Splitter between Pane A and Pane B -->
+        <div
+          class="pane-splitter hidden"
+          id="splitterPaneSplit"
+          role="separator"
+          aria-orientation="vertical"
+          title="Arrastra para ajustar proporción entre Panel 1 y Panel 2 (doble clic 50/50)"
+        ></div>
+
+        <!-- Secondary Split Pane (Pane B — independent workspace/worktree session) -->
+        <div class="studio-pane pane-secondary hidden" id="paneSecondary" aria-label="Segundo panel de sesión">
+          <div class="pane-b-header">
+            <div class="pane-b-top-row">
+              <span class="pane-tag">Panel 2</span>
+              <select id="paneBWorkspaceSelect" class="pane-b-select pane-b-ws-select" aria-label="Proyecto o worktree del Panel 2"></select>
+              <button type="button" class="icon-btn" id="btnPaneBFocus" title="Inspeccionar este proyecto en el Panel 1 / Artefactos">
+                <svg width="14" height="14" aria-hidden="true"><use href="#icon-eye"></use></svg>
+              </button>
+              <button type="button" class="icon-btn" id="btnPaneBClear" title="Limpiar chat de este workspace">
+                <svg width="14" height="14" aria-hidden="true"><use href="#icon-trash"></use></svg>
+              </button>
+              <button type="button" class="icon-btn" id="btnPaneBClose" title="Cerrar Panel 2">
+                <svg width="14" height="14" aria-hidden="true"><use href="#icon-close"></use></svg>
+              </button>
+            </div>
+            <div class="pane-b-controls-row">
+              <select id="paneBModeSelect" class="pane-b-select" aria-label="Fase del Panel 2">
+                <option value="discover">1 · Discover</option>
+                <option value="spec">2 · Spec</option>
+                <option value="plan">3 · Plan</option>
+                <option value="test-gen">4 · Tests</option>
+                <option value="build" selected>5 · Build</option>
+                <option value="qa">6 · QA</option>
+                <option value="audit">7 · Audit</option>
+              </select>
+              <select id="paneBAgentSelect" class="pane-b-select" aria-label="Motor del Panel 2">
+                <option value="gemini">Gemini Pro</option>
+                <option value="sonnet">Sonnet</option>
+                <option value="opus">Opus</option>
+              </select>
+              <select id="paneBEffortSelect" class="pane-b-select" aria-label="Esfuerzo del Panel 2">
+                <option value="low">Bajo</option>
+                <option value="medium" selected>Medio</option>
+                <option value="high">Alto</option>
+                <option value="max">Máx</option>
+              </select>
+              <label class="pane-b-all-toggle" title="Ejecutar todas las tareas pendientes en Build">
+                <input type="checkbox" id="paneBBuildAll" />
+                <span>--all</span>
+              </label>
+            </div>
+          </div>
+
+          <section class="chat-messages pane-b-messages" id="paneBMessages" aria-live="polite">
+            <div class="empty-hint">Selecciona otro proyecto o worktree arriba para trabajar en paralelo.</div>
+          </section>
+
+          <footer class="pane-b-composer">
+            <textarea
+              id="paneBPromptInput"
+              rows="2"
+              placeholder="Instrucción para Panel 2 (Ctrl+Enter para ejecutar)…"
+            ></textarea>
+            <div class="pane-b-composer-actions">
+              <button type="button" class="btn btn-danger btn-xs hidden" id="btnPaneBStop">Detener</button>
+              <button type="button" class="btn btn-prominent btn-xs" id="btnPaneBSend">Ejecutar</button>
+            </div>
+          </footer>
+        </div>
+      </div>
     </main>
 
     <!-- Draggable Splitter: Main <-> Inspector -->
@@ -1000,6 +1099,23 @@
             />
             <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsPickRoot">Explorador…</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsAddRoot">Añadir</button>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <div class="settings-section-title">4. Autopiloto (encadenado automático de fases)</div>
+          <p class="settings-section-sub">Al terminar una fase con éxito, avanza y ejecuta la siguiente automáticamente salvo en los puntos de parada marcados.</p>
+          <div class="autopilot-settings-box">
+            <label class="autopilot-check-row">
+              <input type="checkbox" id="settingsAutopilotEnabled" />
+              <span>Activar <strong>Autopilot</strong> por defecto</span>
+            </label>
+            <label class="autopilot-check-row">
+              <input type="checkbox" id="settingsAutopilotBuildAll" />
+              <span>En fase <strong>Build</strong>, ejecutar <code>--all</code> (todas las tareas pendientes del plan)</span>
+            </label>
+            <div class="autopilot-pauses-label">Pausar automáticamente para revisión humana después de:</div>
+            <div class="autopilot-pauses-grid" id="settingsAutopilotPauses"></div>
           </div>
         </section>
       </div>

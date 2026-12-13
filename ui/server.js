@@ -166,18 +166,26 @@ const FACTORY_PRESETS = {
   },
 };
 
+const DEFAULT_AUTOPILOT = {
+  enabled: false,
+  pauseAfter: ['discover', 'spec'],
+  buildAll: true,
+};
+
 function loadFactoryConfig() {
   const fallback = {
     preset: 'pattern-a',
     phaseAgents: { ...FACTORY_PRESETS['pattern-a'].phaseAgents },
     phaseEfforts: { ...DEFAULT_PHASE_EFFORT },
     projectRoots: [],
+    autopilot: { ...DEFAULT_AUTOPILOT, pauseAfter: [...DEFAULT_AUTOPILOT.pauseAfter] },
   };
   try {
     if (!fs.existsSync(CONFIG_FILE)) return fallback;
     const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
     const validAgents = new Set(['gemini', 'sonnet', 'opus']);
     const validEfforts = new Set(['low', 'medium', 'high', 'max']);
+    const validPhases = new Set(['discover', 'spec', 'plan', 'test-gen', 'build', 'qa', 'audit']);
     const phaseAgents = { ...fallback.phaseAgents };
     const phaseEfforts = { ...fallback.phaseEfforts };
     if (raw.phaseAgents && typeof raw.phaseAgents === 'object') {
@@ -196,7 +204,15 @@ function loadFactoryConfig() {
     const preset = typeof raw.preset === 'string' && (FACTORY_PRESETS[raw.preset] || raw.preset === 'custom')
       ? raw.preset
       : 'custom';
-    return { preset, phaseAgents, phaseEfforts, projectRoots };
+    const autopilot = { ...fallback.autopilot };
+    if (raw.autopilot && typeof raw.autopilot === 'object') {
+      if (typeof raw.autopilot.enabled === 'boolean') autopilot.enabled = raw.autopilot.enabled;
+      if (typeof raw.autopilot.buildAll === 'boolean') autopilot.buildAll = raw.autopilot.buildAll;
+      if (Array.isArray(raw.autopilot.pauseAfter)) {
+        autopilot.pauseAfter = raw.autopilot.pauseAfter.filter((p) => validPhases.has(p));
+      }
+    }
+    return { preset, phaseAgents, phaseEfforts, projectRoots, autopilot };
   } catch {
     return fallback;
   }
@@ -1013,11 +1029,27 @@ app.post('/api/config', (req, res) => {
       }
     }
 
+    const nextAutopilot = {
+      ...current.autopilot,
+      pauseAfter: Array.isArray(current.autopilot && current.autopilot.pauseAfter)
+        ? [...current.autopilot.pauseAfter]
+        : [...DEFAULT_AUTOPILOT.pauseAfter],
+    };
+    if (body.autopilot && typeof body.autopilot === 'object') {
+      const validPhases = new Set(['discover', 'spec', 'plan', 'test-gen', 'build', 'qa', 'audit']);
+      if (typeof body.autopilot.enabled === 'boolean') nextAutopilot.enabled = body.autopilot.enabled;
+      if (typeof body.autopilot.buildAll === 'boolean') nextAutopilot.buildAll = body.autopilot.buildAll;
+      if (Array.isArray(body.autopilot.pauseAfter)) {
+        nextAutopilot.pauseAfter = [...new Set(body.autopilot.pauseAfter.filter((p) => validPhases.has(p)))];
+      }
+    }
+
     const saved = saveFactoryConfig({
       preset: nextPreset,
       phaseAgents: nextAgents,
       phaseEfforts: nextEfforts,
       projectRoots: nextRoots,
+      autopilot: nextAutopilot,
     });
 
     res.json({

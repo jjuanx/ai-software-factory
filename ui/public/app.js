@@ -90,6 +90,16 @@
     phaseAgents: loadSavedPhaseAgents(),
     phaseEfforts: { ...DEFAULT_PHASE_EFFORTS },
     projectRoots: [],
+    autopilot: { enabled: false, pauseAfter: ['discover', 'spec'], buildAll: true },
+    autopilotTimerId: null,
+    splitOpen: false,
+    paneB: {
+      workspace: null,
+      runId: null,
+      abortController: null,
+      startMs: 0,
+      timerId: null,
+    },
     settingsDraft: null,
     pendingLongPasteText: null,
     afterBranchCreatedCallback: null,
@@ -111,6 +121,24 @@
     btnWorktreesLabel: document.getElementById('btnWorktreesLabel'),
     presetQuickSelect: document.getElementById('presetQuickSelect'),
     btnOpenSettings: document.getElementById('btnOpenSettings'),
+    btnToggleSplit: document.getElementById('btnToggleSplit'),
+    btnAutopilotToggle: document.getElementById('btnAutopilotToggle'),
+    btnAutopilotLabel: document.getElementById('btnAutopilotLabel'),
+    workspacePanes: document.getElementById('workspacePanes'),
+    splitterPaneSplit: document.getElementById('splitterPaneSplit'),
+    paneSecondary: document.getElementById('paneSecondary'),
+    paneBWorkspaceSelect: document.getElementById('paneBWorkspaceSelect'),
+    paneBModeSelect: document.getElementById('paneBModeSelect'),
+    paneBAgentSelect: document.getElementById('paneBAgentSelect'),
+    paneBEffortSelect: document.getElementById('paneBEffortSelect'),
+    paneBBuildAll: document.getElementById('paneBBuildAll'),
+    paneBMessages: document.getElementById('paneBMessages'),
+    paneBPromptInput: document.getElementById('paneBPromptInput'),
+    btnPaneBSend: document.getElementById('btnPaneBSend'),
+    btnPaneBStop: document.getElementById('btnPaneBStop'),
+    btnPaneBFocus: document.getElementById('btnPaneBFocus'),
+    btnPaneBClear: document.getElementById('btnPaneBClear'),
+    btnPaneBClose: document.getElementById('btnPaneBClose'),
     splitterLeft: document.getElementById('splitterLeft'),
     splitterRight: document.getElementById('splitterRight'),
     headerEngineChip: document.getElementById('headerEngineChip'),
@@ -184,6 +212,9 @@
     settingsNewRootInput: document.getElementById('settingsNewRootInput'),
     btnSettingsPickRoot: document.getElementById('btnSettingsPickRoot'),
     btnSettingsAddRoot: document.getElementById('btnSettingsAddRoot'),
+    settingsAutopilotEnabled: document.getElementById('settingsAutopilotEnabled'),
+    settingsAutopilotBuildAll: document.getElementById('settingsAutopilotBuildAll'),
+    settingsAutopilotPauses: document.getElementById('settingsAutopilotPauses'),
     btnSaveSettings: document.getElementById('btnSaveSettings'),
     formOpenFolder: document.getElementById('formOpenFolder'),
     formNewProject: document.getElementById('formNewProject'),
@@ -901,6 +932,13 @@
       el.presetQuickSelect.value = state.preset;
     }
 
+    if (el.btnAutopilotToggle) {
+      el.btnAutopilotToggle.classList.toggle('is-on', Boolean(state.autopilot && state.autopilot.enabled));
+      if (el.btnAutopilotLabel) {
+        el.btnAutopilotLabel.textContent = state.autopilot && state.autopilot.enabled ? 'Autopilot: ON' : 'Autopilot';
+      }
+    }
+
     syncEngineAccent();
 
     const arts = state.lastArtifacts;
@@ -1245,6 +1283,7 @@
             ${worktrees.length > 0 ? `<span class="ws-wt-toggle" data-wt-toggle title="Mostrar/ocultar ${worktrees.length} worktree(s)">${isExpanded ? '▾' : '▸'} ${worktrees.length} wt</span>` : ''}
             ${ws.initialized ? '<span class="badge factory">factory</span>' : ''}
             ${ws.isGit && worktrees.length === 0 ? '<span class="badge">git</span>' : ''}
+            <span class="ws-split-open-btn" data-open-pane-b title="Abrir en Panel 2 (Split View)">2</span>
           </span>
         </div>
         <div class="ws-path">${escapeHtml(ws.branch ? `${ws.branch} · ${ws.path}` : ws.path)}</div>
@@ -1260,6 +1299,14 @@
             state.expandedProjects.add(ws.path);
           }
           renderWorkspaces();
+        });
+      }
+
+      const splitBtn = btn.querySelector('[data-open-pane-b]');
+      if (splitBtn) {
+        splitBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openWorkspaceInPaneB(ws.path);
         });
       }
 
@@ -1291,8 +1338,16 @@
             </span>
             <span class="ws-badges">
               ${wtRun ? `<span class="badge running"><span class="badge-pulse-dot"></span>${escapeHtml(wtRun.mode)}</span>` : ''}
+              <span class="ws-split-open-btn" data-open-pane-b title="Abrir este worktree en Panel 2">2</span>
             </span>
           `;
+          const wtSplitBtn = wtBtn.querySelector('[data-open-pane-b]');
+          if (wtSplitBtn) {
+            wtSplitBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              openWorkspaceInPaneB(wt.path);
+            });
+          }
           wtBtn.addEventListener('click', () => selectWorkspace(wt.path));
           list.appendChild(wtBtn);
         }
@@ -1301,6 +1356,7 @@
 
       el.workspaceList.appendChild(group);
     }
+    populatePaneBWorkspaceSelect();
   }
 
   async function refreshRunsStatus() {
@@ -1329,7 +1385,15 @@
     }
   }
 
+  function cancelAutopilotCountdown() {
+    if (state.autopilotTimerId) {
+      clearTimeout(state.autopilotTimerId);
+      state.autopilotTimerId = null;
+    }
+  }
+
   function detachActiveStreamViewer() {
+    cancelAutopilotCountdown();
     if (state.abortController) {
       state.abortController.abort();
       state.abortController = null;
@@ -1645,8 +1709,11 @@
       return;
     }
     const mode = el.modeSelect.value;
-    const prompt = el.promptInput.value.trim();
-    const buildAll = Boolean(el.buildAllCheck && el.buildAllCheck.checked);
+    const prompt = options.fromAutopilot ? '' : el.promptInput.value.trim();
+    const buildAll =
+      typeof options.overrideBuildAll === 'boolean'
+        ? options.overrideBuildAll
+        : Boolean(el.buildAllCheck && el.buildAllCheck.checked);
     const effort = state.effort || 'medium';
     const agent = getActiveAgentForMode(mode);
 
@@ -1839,7 +1906,28 @@
             const nextMode = computeNextAfterSuccess(mode, latestArts);
             el.modeSelect.value = nextMode;
             updatePipelineUI();
-            showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
+
+            if (state.autopilot && state.autopilot.enabled) {
+              const pauses = Array.isArray(state.autopilot.pauseAfter) ? state.autopilot.pauseAfter : [];
+              if (mode === 'audit') {
+                showToast('⚡ Autopilot completado: pipeline finalizado en Audit.', 4000);
+              } else if (pauses.includes(mode)) {
+                showToast(`⚡ Autopilot pausado tras ${MODE_LABELS[mode]} para tu revisión.`, 4200);
+              } else {
+                showToast(`⚡ Autopilot: lanzando ${MODE_LABELS[nextMode]} en 2s…`, 2200);
+                cancelAutopilotCountdown();
+                state.autopilotTimerId = setTimeout(() => {
+                  state.autopilotTimerId = null;
+                  if (state.activeWorkspace !== runWorkspace || !state.autopilot.enabled) return;
+                  runFactoryPhase({
+                    fromAutopilot: true,
+                    overrideBuildAll: nextMode === 'build' ? Boolean(state.autopilot.buildAll) : false,
+                  });
+                }, 1800);
+              }
+            } else {
+              showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
+            }
           }
         }
       } else {
@@ -1849,6 +1937,7 @@
   }
 
   async function stopRunningPhase() {
+    cancelAutopilotCountdown();
     if (state.currentRunId) {
       try {
         await fetch('/api/run/stop', {
@@ -2093,6 +2182,14 @@
     if (Array.isArray(config.projectRoots)) {
       state.projectRoots = [...config.projectRoots];
     }
+    if (config.autopilot && typeof config.autopilot === 'object') {
+      state.autopilot = {
+        enabled: Boolean(config.autopilot.enabled),
+        pauseAfter: Array.isArray(config.autopilot.pauseAfter) ? [...config.autopilot.pauseAfter] : ['discover', 'spec'],
+        buildAll: config.autopilot.buildAll !== false,
+      };
+    }
+    syncPaneBModeDefaults();
     updatePipelineUI();
   }
 
@@ -2209,6 +2306,30 @@
         el.settingsRootsList.appendChild(chip);
       });
     }
+
+    // 4. Autopilot settings
+    if (el.settingsAutopilotEnabled && draft.autopilot) {
+      el.settingsAutopilotEnabled.checked = Boolean(draft.autopilot.enabled);
+    }
+    if (el.settingsAutopilotBuildAll && draft.autopilot) {
+      el.settingsAutopilotBuildAll.checked = Boolean(draft.autopilot.buildAll);
+    }
+    if (el.settingsAutopilotPauses && draft.autopilot) {
+      el.settingsAutopilotPauses.innerHTML = '';
+      for (const phase of PIPELINE_ORDER.slice(0, -1)) {
+        const label = document.createElement('label');
+        label.className = 'autopilot-pause-chip';
+        const checked = draft.autopilot.pauseAfter.includes(phase);
+        label.innerHTML = `<input type="checkbox" ${checked ? 'checked' : ''} /><span>${escapeHtml(MODE_LABELS[phase])}</span>`;
+        label.querySelector('input').addEventListener('change', (e) => {
+          const set = new Set(draft.autopilot.pauseAfter);
+          if (e.target.checked) set.add(phase);
+          else set.delete(phase);
+          draft.autopilot.pauseAfter = Array.from(set);
+        });
+        el.settingsAutopilotPauses.appendChild(label);
+      }
+    }
   }
 
   async function openSettingsModal() {
@@ -2220,9 +2341,482 @@
       phaseAgents: { ...state.phaseAgents },
       phaseEfforts: { ...state.phaseEfforts },
       projectRoots: [...state.projectRoots],
+      autopilot: {
+        enabled: Boolean(state.autopilot.enabled),
+        pauseAfter: [...(state.autopilot.pauseAfter || [])],
+        buildAll: Boolean(state.autopilot.buildAll),
+      },
     };
     renderSettingsModalContent();
     el.modalSettings.classList.remove('hidden');
+  }
+
+  if (el.settingsAutopilotEnabled) {
+    el.settingsAutopilotEnabled.addEventListener('change', () => {
+      if (state.settingsDraft && state.settingsDraft.autopilot) {
+        state.settingsDraft.autopilot.enabled = el.settingsAutopilotEnabled.checked;
+      }
+    });
+  }
+
+  if (el.settingsAutopilotBuildAll) {
+    el.settingsAutopilotBuildAll.addEventListener('change', () => {
+      if (state.settingsDraft && state.settingsDraft.autopilot) {
+        state.settingsDraft.autopilot.buildAll = el.settingsAutopilotBuildAll.checked;
+      }
+    });
+  }
+
+  if (el.btnAutopilotToggle) {
+    el.btnAutopilotToggle.addEventListener('click', async () => {
+      const nextEnabled = !state.autopilot.enabled;
+      if (!nextEnabled) cancelAutopilotCountdown();
+      state.autopilot.enabled = nextEnabled;
+      updatePipelineUI();
+      await persistQuickConfig({ autopilot: state.autopilot });
+      showToast(
+        nextEnabled
+          ? `⚡ Autopilot activado (pausa tras: ${(state.autopilot.pauseAfter || []).join(', ') || 'ninguna'})`
+          : 'Autopilot desactivado.'
+      );
+    });
+  }
+
+  /* ========================
+     SPLIT VIEW MULTI-SESSION (PANE B)
+     ======================== */
+  function flattenAllWorkspaces() {
+    const flat = [];
+    for (const ws of state.workspaces) {
+      flat.push({ path: ws.path, label: `${ws.name}${ws.branch ? ` (${ws.branch})` : ''}` });
+      if (Array.isArray(ws.worktrees)) {
+        for (const wt of ws.worktrees) {
+          flat.push({ path: wt.path, label: `  ↳ ${ws.name} · ${wt.branch || wt.name}` });
+        }
+      }
+    }
+    return flat;
+  }
+
+  function populatePaneBWorkspaceSelect() {
+    if (!el.paneBWorkspaceSelect) return;
+    const flat = flattenAllWorkspaces();
+    const prev = state.paneB.workspace;
+    el.paneBWorkspaceSelect.innerHTML = '';
+    if (!flat.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'Sin proyectos';
+      el.paneBWorkspaceSelect.appendChild(opt);
+      return;
+    }
+    for (const item of flat) {
+      const opt = document.createElement('option');
+      opt.value = item.path;
+      opt.textContent = item.label;
+      el.paneBWorkspaceSelect.appendChild(opt);
+    }
+    if (prev && flat.some((f) => f.path === prev)) {
+      el.paneBWorkspaceSelect.value = prev;
+    } else if (state.splitOpen) {
+      const other = flat.find((f) => f.path !== state.activeWorkspace) || flat[0];
+      state.paneB.workspace = other ? other.path : null;
+      if (state.paneB.workspace) el.paneBWorkspaceSelect.value = state.paneB.workspace;
+    }
+  }
+
+  function syncPaneBModeDefaults() {
+    if (!el.paneBModeSelect || !el.paneBAgentSelect || !el.paneBEffortSelect) return;
+    const m = el.paneBModeSelect.value;
+    el.paneBAgentSelect.value = state.phaseAgents[m] || DEFAULT_PHASE_AGENTS[m] || 'gemini';
+    el.paneBEffortSelect.value = state.phaseEfforts[m] || DEFAULT_PHASE_EFFORTS[m] || 'medium';
+  }
+
+  function setPaneBRunningUI(isRunning, customStartMs = null) {
+    if (!el.btnPaneBSend || !el.btnPaneBStop) return;
+    el.btnPaneBSend.disabled = isRunning;
+    el.btnPaneBStop.classList.toggle('hidden', !isRunning);
+    clearInterval(state.paneB.timerId);
+    if (isRunning) {
+      state.paneB.startMs = customStartMs || Date.now();
+      state.paneB.timerId = setInterval(() => {
+        const label = formatElapsedSeconds(Date.now() - state.paneB.startMs);
+        el.paneBMessages.querySelectorAll('[data-live-timer]').forEach((node) => {
+          node.textContent = label;
+        });
+      }, 1000);
+    } else {
+      state.paneB.startMs = 0;
+    }
+  }
+
+  function detachPaneBViewer() {
+    if (state.paneB.abortController) {
+      state.paneB.abortController.abort();
+      state.paneB.abortController = null;
+    }
+    state.paneB.runId = null;
+    setPaneBRunningUI(false);
+  }
+
+  function renderPaneBChat() {
+    if (!el.paneBMessages) return;
+    el.paneBMessages.innerHTML = '';
+    if (!state.paneB.workspace) {
+      el.paneBMessages.innerHTML = '<div class="empty-hint">Selecciona otro proyecto o worktree arriba para trabajar en paralelo.</div>';
+      return;
+    }
+    const history = loadChatHistory(state.paneB.workspace);
+    if (!history.length) {
+      el.paneBMessages.innerHTML = '<div class="empty-hint">Panel 2 listo. Lanza una fase en paralelo para este workspace.</div>';
+      return;
+    }
+    for (const msg of history) {
+      el.paneBMessages.appendChild(renderChatMessageNode(msg));
+    }
+    el.paneBMessages.scrollTop = el.paneBMessages.scrollHeight;
+  }
+
+  async function reattachPaneBRunIfAny(workspacePath) {
+    if (!workspacePath || !state.splitOpen) return;
+    const activeRun = state.activeRunsByWorkspace.get(workspacePath);
+    if (!activeRun || activeRun.status !== 'running') return;
+    if (state.paneB.runId === activeRun.runId) return;
+
+    const history = loadChatHistory(workspacePath);
+    let assistantMsg = history.find((m) => m.role === 'assistant' && m.runId === activeRun.runId);
+    if (!assistantMsg) {
+      assistantMsg = {
+        role: 'assistant',
+        runId: activeRun.runId,
+        mode: activeRun.mode,
+        agent: activeRun.agent,
+        effort: activeRun.effort,
+        content: '',
+        logs: '',
+        streaming: true,
+        timestamp: activeRun.startedAt,
+      };
+      history.push(assistantMsg);
+    } else {
+      assistantMsg.streaming = true;
+    }
+
+    renderPaneBChat();
+    let nodeRef = el.paneBMessages.lastElementChild;
+    if (!nodeRef) {
+      nodeRef = renderChatMessageNode(assistantMsg);
+      el.paneBMessages.appendChild(nodeRef);
+    }
+
+    const controller = new AbortController();
+    state.paneB.abortController = controller;
+    state.paneB.runId = activeRun.runId;
+    const startedAtMs = new Date(activeRun.startedAt).getTime() || Date.now();
+    setPaneBRunningUI(true, startedAtMs);
+
+    const rerenderLive = () => {
+      if (state.paneB.workspace !== workspacePath) return;
+      const fresh = renderChatMessageNode(assistantMsg);
+      nodeRef.replaceWith(fresh);
+      nodeRef = fresh;
+      el.paneBMessages.scrollTop = el.paneBMessages.scrollHeight;
+    };
+
+    let detached = false;
+    try {
+      const response = await fetch(`/api/runs/${encodeURIComponent(activeRun.runId)}/stream`, {
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`Error reconectando Panel 2 (${response.status})`);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buffer.indexOf('\n\n')) !== -1) {
+          const rawEvent = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          let eventType = 'message';
+          let dataLine = '';
+          for (const line of rawEvent.split('\n')) {
+            if (line.startsWith('event:')) eventType = line.slice(6).trim();
+            if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+          }
+          if (!dataLine) continue;
+          const payload = JSON.parse(dataLine);
+          if (eventType === 'snapshot') {
+            assistantMsg.content = payload.assistantText || '';
+            assistantMsg.logs = payload.logsText || '';
+            assistantMsg.streaming = payload.status === 'running';
+            rerenderLive();
+          } else if (eventType === 'chunk') {
+            if (payload.stream === 'assistant') assistantMsg.content += payload.text;
+            else assistantMsg.logs += payload.text;
+            rerenderLive();
+          } else if (eventType === 'done') {
+            assistantMsg.streaming = false;
+            assistantMsg.durationSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
+            rerenderLive();
+          }
+        }
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') detached = true;
+      else {
+        assistantMsg.streaming = false;
+        assistantMsg.logs += `\n[Error] ${err.message}\n`;
+        rerenderLive();
+      }
+    } finally {
+      saveChatHistory(workspacePath, history);
+      if (!detached) {
+        assistantMsg.streaming = false;
+        if (state.paneB.runId === activeRun.runId) {
+          state.paneB.runId = null;
+          state.paneB.abortController = null;
+          setPaneBRunningUI(false);
+        }
+        await refreshRunsStatus();
+      }
+    }
+  }
+
+  async function selectPaneBWorkspace(targetPath) {
+    detachPaneBViewer();
+    state.paneB.workspace = targetPath || null;
+    if (el.paneBWorkspaceSelect && targetPath) {
+      el.paneBWorkspaceSelect.value = targetPath;
+    }
+    renderPaneBChat();
+    if (targetPath) {
+      await refreshRunsStatus();
+      reattachPaneBRunIfAny(targetPath);
+    }
+  }
+
+  function setSplitViewOpen(open, preferredWorkspace = null) {
+    state.splitOpen = Boolean(open);
+    el.workspacePanes.classList.toggle('is-split', state.splitOpen);
+    el.paneSecondary.classList.toggle('hidden', !state.splitOpen);
+    el.splitterPaneSplit.classList.toggle('hidden', !state.splitOpen);
+    if (el.btnToggleSplit) el.btnToggleSplit.classList.toggle('is-active', state.splitOpen);
+
+    if (state.splitOpen) {
+      populatePaneBWorkspaceSelect();
+      syncPaneBModeDefaults();
+      const target = preferredWorkspace || state.paneB.workspace || el.paneBWorkspaceSelect.value;
+      selectPaneBWorkspace(target);
+    } else {
+      detachPaneBViewer();
+    }
+  }
+
+  function openWorkspaceInPaneB(workspacePath) {
+    setSplitViewOpen(true, workspacePath);
+    const entry = findWorkspaceEntry(workspacePath);
+    const label = entry ? (entry.parent ? `${entry.parent.name} · ${entry.workspace.branch || entry.workspace.name}` : entry.workspace.name) : workspacePath;
+    showToast(`Panel 2: ${label}`);
+  }
+
+  async function runPaneBPhase() {
+    const wsPath = state.paneB.workspace;
+    if (!wsPath) {
+      showToast('Selecciona un workspace en Panel 2 primero.');
+      return;
+    }
+    const mode = el.paneBModeSelect.value;
+    const agent = el.paneBAgentSelect.value;
+    const effort = el.paneBEffortSelect.value;
+    const buildAll = Boolean(el.paneBBuildAll && el.paneBBuildAll.checked);
+    const prompt = el.paneBPromptInput.value.trim();
+
+    if (mode === 'discover' && !prompt) {
+      showToast('Describe la idea en Panel 2 para ejecutar Discover.');
+      el.paneBPromptInput.focus();
+      return;
+    }
+
+    const history = loadChatHistory(wsPath);
+    const startedAtMs = Date.now();
+    const userMsg = { role: 'user', mode, agent, effort, content: prompt, attachments: [], timestamp: new Date().toISOString() };
+    const assistantMsg = { role: 'assistant', mode, agent, effort, content: '', logs: '', streaming: true, timestamp: new Date().toISOString() };
+    history.push(userMsg, assistantMsg);
+    saveChatHistory(wsPath, history);
+    el.paneBPromptInput.value = '';
+
+    renderPaneBChat();
+    let nodeRef = el.paneBMessages.lastElementChild;
+    const controller = new AbortController();
+    state.paneB.abortController = controller;
+    setPaneBRunningUI(true, startedAtMs);
+
+    const rerenderLive = () => {
+      if (state.paneB.workspace !== wsPath) return;
+      const fresh = renderChatMessageNode(assistantMsg);
+      nodeRef.replaceWith(fresh);
+      nodeRef = fresh;
+      el.paneBMessages.scrollTop = el.paneBMessages.scrollHeight;
+    };
+
+    let detached = false;
+    try {
+      const response = await fetch('/api/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ workspace: wsPath, mode, prompt, attachments: [], buildAll, effort, agent }),
+      });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || `Error HTTP ${response.status}`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buffer.indexOf('\n\n')) !== -1) {
+          const rawEvent = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          let eventType = 'message';
+          let dataLine = '';
+          for (const line of rawEvent.split('\n')) {
+            if (line.startsWith('event:')) eventType = line.slice(6).trim();
+            if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+          }
+          if (!dataLine) continue;
+          const payload = JSON.parse(dataLine);
+          if (eventType === 'start') {
+            state.paneB.runId = payload.runId;
+            assistantMsg.runId = payload.runId;
+            assistantMsg.logs += `$ ${payload.command}\n`;
+            saveChatHistory(wsPath, history);
+            refreshRunsStatus();
+            rerenderLive();
+          } else if (eventType === 'chunk') {
+            if (payload.stream === 'assistant') assistantMsg.content += payload.text;
+            else assistantMsg.logs += payload.text;
+            rerenderLive();
+          } else if (eventType === 'error') {
+            assistantMsg.logs += `\n[Error] ${payload.message}\n`;
+            rerenderLive();
+          } else if (eventType === 'done') {
+            assistantMsg.streaming = false;
+            assistantMsg.durationSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
+            if (payload.code === 0 && !assistantMsg.content.trim()) {
+              assistantMsg.content = 'Ejecución completada correctamente.';
+            }
+            rerenderLive();
+          }
+        }
+      }
+    } catch (err) {
+      if (err.name === 'AbortError') detached = true;
+      else {
+        assistantMsg.streaming = false;
+        assistantMsg.logs += `\n[Error] ${err.message}\n`;
+        assistantMsg.content = assistantMsg.content || `Error: ${err.message}`;
+        rerenderLive();
+      }
+    } finally {
+      saveChatHistory(wsPath, history);
+      if (!detached) {
+        assistantMsg.streaming = false;
+        if (state.paneB.workspace === wsPath) {
+          state.paneB.runId = null;
+          state.paneB.abortController = null;
+          setPaneBRunningUI(false);
+        }
+        await refreshRunsStatus();
+        if (wsPath === state.activeWorkspace) {
+          refreshArtifacts();
+        }
+      }
+    }
+  }
+
+  if (el.btnToggleSplit) {
+    el.btnToggleSplit.addEventListener('click', () => setSplitViewOpen(!state.splitOpen));
+  }
+  if (el.btnPaneBClose) {
+    el.btnPaneBClose.addEventListener('click', () => setSplitViewOpen(false));
+  }
+  if (el.btnPaneBFocus) {
+    el.btnPaneBFocus.addEventListener('click', () => {
+      if (state.paneB.workspace) selectWorkspace(state.paneB.workspace);
+    });
+  }
+  if (el.btnPaneBClear) {
+    el.btnPaneBClear.addEventListener('click', () => {
+      if (!state.paneB.workspace) return;
+      localStorage.removeItem(chatStorageKey(state.paneB.workspace));
+      renderPaneBChat();
+      showToast('Historial del Panel 2 limpiado.');
+    });
+  }
+  if (el.paneBWorkspaceSelect) {
+    el.paneBWorkspaceSelect.addEventListener('change', () => selectPaneBWorkspace(el.paneBWorkspaceSelect.value));
+  }
+  if (el.paneBModeSelect) {
+    el.paneBModeSelect.addEventListener('change', syncPaneBModeDefaults);
+  }
+  if (el.btnPaneBSend) {
+    el.btnPaneBSend.addEventListener('click', runPaneBPhase);
+  }
+  if (el.btnPaneBStop) {
+    el.btnPaneBStop.addEventListener('click', async () => {
+      if (!state.paneB.runId) return;
+      await fetch('/api/run/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId: state.paneB.runId }),
+      }).catch(() => {});
+      showToast('Deteniendo ejecución en Panel 2…');
+    });
+  }
+  if (el.paneBPromptInput) {
+    el.paneBPromptInput.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (!el.btnPaneBSend.disabled) runPaneBPhase();
+      }
+    });
+  }
+
+  // Draggable splitter between Pane 1 and Pane 2
+  if (el.splitterPaneSplit) {
+    el.splitterPaneSplit.addEventListener('dblclick', () => {
+      el.workspacePanes.style.setProperty('--pane-split-pct', '50%');
+    });
+    el.splitterPaneSplit.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      el.splitterPaneSplit.setPointerCapture(e.pointerId);
+      el.splitterPaneSplit.classList.add('is-dragging');
+      document.body.classList.add('is-resizing');
+      const rect = el.workspacePanes.getBoundingClientRect();
+      const onMove = (ev) => {
+        const pct = Math.min(74, Math.max(26, ((ev.clientX - rect.left) / rect.width) * 100));
+        el.workspacePanes.style.setProperty('--pane-split-pct', `${pct.toFixed(1)}%`);
+      };
+      const onUp = () => {
+        el.splitterPaneSplit.classList.remove('is-dragging');
+        document.body.classList.remove('is-resizing');
+        el.splitterPaneSplit.removeEventListener('pointermove', onMove);
+        el.splitterPaneSplit.removeEventListener('pointerup', onUp);
+        el.splitterPaneSplit.removeEventListener('pointercancel', onUp);
+      };
+      el.splitterPaneSplit.addEventListener('pointermove', onMove);
+      el.splitterPaneSplit.addEventListener('pointerup', onUp);
+      el.splitterPaneSplit.addEventListener('pointercancel', onUp);
+    });
   }
 
   if (el.btnOpenSettings) {
