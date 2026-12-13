@@ -1,0 +1,13 @@
+# Estado local del usuario (no compartir rutas personales)
+workspaces.json
+
+# Dependencias y logs del servidor UI
+ui/node_modules/
+ui/server.log
+*.log
+
+# Sistema operativo y secretos
+.DS_Store
+Thumbs.db
+.env
+.env.*

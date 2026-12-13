@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark" data-engine="gemini">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Software Factory — Orchestrator</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%234285F4'/%3E%3Cstop offset='50%25' stop-color='%238B6FE8'/%3E%3Cstop offset='100%25' stop-color='%23D97757'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='1.5' y='1.5' width='25' height='25' rx='7.5' fill='%230e1018' stroke='url(%23g)' stroke-width='2'/%3E%3Cpath d='M14 5.5L21.5 9.8V18.2L14 22.5L6.5 18.2V9.8L14 5.5Z' stroke='url(%23g)' stroke-width='1.8' fill='none'/%3E%3Ccircle cx='14' cy='14' r='2.8' fill='url(%23g)'/%3E%3C/svg%3E"
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Shared SVG Definitions (Brand Gradients & Reusable Symbols) -->
+  <svg width="0" height="0" style="position:absolute;pointer-events:none;opacity:0" aria-hidden="true">
+    <defs>
+      <linearGradient id="geminiGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#4285F4" />
+        <stop offset="52%" stop-color="#6F7CF0" />
+        <stop offset="100%" stop-color="#9B72CB" />
+      </linearGradient>
+      <linearGradient id="claudeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#EB9476" />
+        <stop offset="55%" stop-color="#D97757" />
+        <stop offset="100%" stop-color="#B85B3D" />
+      </linearGradient>
+      <linearGradient id="factoryGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#4285F4" />
+        <stop offset="50%" stop-color="#8B6FE8" />
+        <stop offset="100%" stop-color="#D97757" />
+      </linearGradient>
+
+      <!-- Gemini / AGY 4-Point Geometric Star -->
+      <symbol id="icon-gemini" viewBox="0 0 24 24">
+        <path
+          d="M12 1.8C12.35 7.35 16.65 11.65 22.2 12C16.65 12.35 12.35 16.65 12 22.2C11.65 16.65 7.35 12.35 1.8 12C7.35 11.65 11.65 7.35 12 1.8Z"
+          fill="url(#geminiGrad)"
+        />
+      </symbol>
+
+      <!-- Claude Warm Terracotta Sunburst / Spark -->
+      <symbol id="icon-claude" viewBox="0 0 24 24">
+        <g stroke="#D97757" stroke-width="2.15" stroke-linecap="round">
+          <line x1="12" y1="2.4" x2="12" y2="8.1" />
+          <line x1="12" y1="15.9" x2="12" y2="21.6" />
+          <line x1="2.4" y1="12" x2="8.1" y2="12" />
+          <line x1="15.9" y1="12" x2="21.6" y2="12" />
+          <line x1="5.2" y1="5.2" x2="9.25" y2="9.25" />
+          <line x1="14.75" y1="14.75" x2="18.8" y2="18.8" />
+          <line x1="18.8" y1="5.2" x2="14.75" y2="9.25" />
+          <line x1="9.25" y1="14.75" x2="5.2" y2="18.8" />
+          <line x1="8.3" y1="3.1" x2="10.5" y2="8.4" stroke-width="1.65" />
+          <line x1="15.7" y1="20.9" x2="13.5" y2="15.6" stroke-width="1.65" />
+          <line x1="20.9" y1="8.3" x2="15.6" y2="10.5" stroke-width="1.65" />
+          <line x1="3.1" y1="15.7" x2="8.4" y2="13.5" stroke-width="1.65" />
+        </g>
+        <circle cx="12" cy="12" r="2.3" fill="#D97757" />
+      </symbol>
+
+      <!-- AI Software Factory Custom Hex Prism Emblem -->
+      <symbol id="icon-factory-logo" viewBox="0 0 28 28">
+        <rect x="1.5" y="1.5" width="25" height="25" rx="7.5" fill="url(#factoryGrad)" fill-opacity="0.16" stroke="url(#factoryGrad)" stroke-width="1.5" />
+        <path d="M14 5.5L21.5 9.8V18.2L14 22.5L6.5 18.2V9.8L14 5.5Z" stroke="url(#factoryGrad)" stroke-width="1.6" stroke-linejoin="round" fill="none" />
+        <path d="M14 5.5V14M14 14L21.5 9.8M14 14L6.5 9.8M14 14V22.5" stroke="url(#factoryGrad)" stroke-width="1.4" stroke-linecap="round" opacity="0.85" />
+        <circle cx="14" cy="14" r="2.4" fill="url(#factoryGrad)" />
+      </symbol>
+
+      <!-- Common UI Icons (Lucide / SF Style) -->
+      <symbol id="icon-git-branch" viewBox="0 0 24 24">
+        <line x1="6" y1="3" x2="6" y2="15" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>
+        <circle cx="18" cy="6" r="3" stroke="currentColor" stroke-width="1.85" fill="none"/>
+        <circle cx="6" cy="18" r="3" stroke="currentColor" stroke-width="1.85" fill="none"/>
+        <path d="M18 9a9 9 0 0 1-9 9" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-folder" viewBox="0 0 24 24">
+        <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9.4a2 2 0 0 1 1.48.66l1.24 1.38a2 2 0 0 0 1.48.66H18.5A2.5 2.5 0 0 1 21 10.2v7.3a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-10Z" stroke="currentColor" stroke-width="1.75" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-folder-plus" viewBox="0 0 24 24">
+        <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9.4a2 2 0 0 1 1.48.66l1.24 1.38a2 2 0 0 0 1.48.66H18.5A2.5 2.5 0 0 1 21 10.2v7.3a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-10Z" stroke="currentColor" stroke-width="1.75" fill="none"/>
+        <path d="M12 11v5M9.5 13.5h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </symbol>
+
+      <symbol id="icon-paperclip" viewBox="0 0 24 24">
+        <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-copy" viewBox="0 0 24 24">
+        <rect x="9" y="9" width="12" height="12" rx="2.2" stroke="currentColor" stroke-width="1.8" fill="none"/>
+        <path d="M5 15H4.2A2.2 2.2 0 0 1 2 12.8V4.2A2.2 2.2 0 0 1 4.2 2h8.6A2.2 2.2 0 0 1 15 4.2V5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-check" viewBox="0 0 24 24">
+        <path d="M20 6L9 17l-5-5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-trash" viewBox="0 0 24 24">
+        <path d="M3 6h18M8 6V4.2A1.2 1.2 0 0 1 9.2 3h5.6A1.2 1.2 0 0 1 16 4.2V6m2.5 0-.8 13.1A2 2 0 0 1 15.7 21H8.3a2 2 0 0 1-2-1.9L5.5 6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-stop" viewBox="0 0 24 24">
+        <rect x="6" y="6" width="12" height="12" rx="2.2" fill="currentColor"/>
+      </symbol>
+
+      <symbol id="icon-send" viewBox="0 0 24 24">
+        <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-refresh" viewBox="0 0 24 24">
+        <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8.3M21 3.5v4.8h-4.8" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-close" viewBox="0 0 24 24">
+        <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="1.95" stroke-linecap="round"/>
+      </symbol>
+
+      <symbol id="icon-plus" viewBox="0 0 24 24">
+        <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+
+      <symbol id="icon-alert" viewBox="0 0 24 24">
+        <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" stroke="currentColor" stroke-width="1.8" fill="none"/>
+        <path d="M12 9v4M12 17h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+
+      <symbol id="icon-terminal" viewBox="0 0 24 24">
+        <rect x="2.5" y="3.5" width="19" height="17" rx="3" stroke="currentColor" stroke-width="1.75" fill="none"/>
+        <path d="m7 9 3.5 3L7 15m5.5 0H17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-file" viewBox="0 0 24 24">
+        <path d="M14 2H6.5A2.5 2.5 0 0 0 4 4.5v15A2.5 2.5 0 0 0 6.5 22h11a2.5 2.5 0 0 0 2.5-2.5V8L14 2Z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" fill="none"/>
+        <path d="M14 2v6h6" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-sun" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="4.2" stroke="currentColor" stroke-width="1.8" fill="none"/>
+        <path d="M12 2.3v2.3M12 19.4v2.3M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.3 12h2.3M19.4 12h2.3M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </symbol>
+
+      <symbol id="icon-moon" viewBox="0 0 24 24">
+        <path d="M20.4 14.8A8.5 8.5 0 0 1 9.2 3.6a8.5 8.5 0 1 0 11.2 11.2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-eye" viewBox="0 0 24 24">
+        <path d="M2.2 12S5.8 5.5 12 5.5 21.8 12 21.8 12 18.2 18.5 12 18.5 2.2 12 2.2 12Z" stroke="currentColor" stroke-width="1.75" fill="none"/>
+        <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.75" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-pen" viewBox="0 0 24 24">
+        <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5Z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <!-- 7 Pipeline Phase Icons -->
+      <symbol id="icon-phase-discover" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.75" fill="none"/>
+        <polygon points="15.8 8.2 13.7 13.7 8.2 15.8 10.3 10.3 15.8 8.2" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-phase-spec" viewBox="0 0 24 24">
+        <path d="M12 3 2.8 8 12 13l9.2-5L12 3Z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" fill="none"/>
+        <path d="m2.8 12.5 9.2 5 9.2-5M2.8 16.8l9.2 5 9.2-5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-phase-plan" viewBox="0 0 24 24">
+        <rect x="3.5" y="4.5" width="4.5" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.75" fill="none"/>
+        <path d="M11 6.8h9.5M11 12h9.5M11 17.2h9.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <path d="m3.6 12.2 1.5 1.5 2.8-2.8M3.6 17.4l1.5 1.5 2.8-2.8" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-phase-tests" viewBox="0 0 24 24">
+        <path d="M9.5 3h5M10.5 3v5.4L5.2 17.6A2.3 2.3 0 0 0 7.2 21h9.6a2.3 2.3 0 0 0 2-3.4L13.5 8.4V3" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        <path d="M7.5 15h9" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+      </symbol>
+
+      <symbol id="icon-phase-build" viewBox="0 0 24 24">
+        <rect x="5" y="5" width="14" height="14" rx="2.6" stroke="currentColor" stroke-width="1.75" fill="none"/>
+        <rect x="9" y="9" width="6" height="6" rx="1" stroke="currentColor" stroke-width="1.75" fill="none"/>
+        <path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+      </symbol>
+
+      <symbol id="icon-phase-qa" viewBox="0 0 24 24">
+        <path d="M12 2.6 4.5 5.8v5.5c0 5.1 3.2 9.7 7.5 11.1 4.3-1.4 7.5-6 7.5-11.1V5.8L12 2.6Z" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" fill="none"/>
+        <path d="m8.8 12.2 2.2 2.2 4.4-4.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      </symbol>
+
+      <symbol id="icon-phase-audit" viewBox="0 0 24 24">
+        <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.8" fill="none"/>
+        <path d="m20.5 20.5-4.3-4.3M8.5 11h5M11 8.5v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </symbol>
+    </defs>
+  </svg>
+
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <div class="app-shell" id="appShell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Navegación de workspaces">
+      <div class="sidebar-header">
+        <div class="brand">
+          <svg class="brand-logo" width="30" height="30" aria-hidden="true">
+            <use href="#icon-factory-logo"></use>
+          </svg>
+          <div class="brand-text">
+            <div class="brand-title-row">
+              <span class="brand-title">AI Factory</span>
+              <span class="brand-pill">v2</span>
+            </div>
+            <div class="brand-sub">Multi-Agent Studio · OAuth</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-actions">
+        <button class="btn btn-secondary btn-icon-label" id="btnNewProject">
+          <svg width="15" height="15" aria-hidden="true"><use href="#icon-folder-plus"></use></svg>
+          <span>Nuevo</span>
+        </button>
+        <button class="btn btn-secondary btn-icon-label" id="btnOpenFolder">
+          <svg width="15" height="15" aria-hidden="true"><use href="#icon-folder"></use></svg>
+          <span>Abrir…</span>
+        </button>
+      </div>
+
+      <div class="sidebar-section-label">
+        <span>Workspaces</span>
+      </div>
+      <div class="workspace-list" id="workspaceList" role="list">
+        <div class="empty-hint">Cargando proyectos…</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="engine-legend">
+          <span class="legend-item">
+            <svg width="13" height="13" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+            <span>Gemini AI Pro</span>
+          </span>
+          <span class="legend-sep">·</span>
+          <span class="legend-item">
+            <svg width="13" height="13" aria-hidden="true"><use href="#icon-claude"></use></svg>
+            <span>Claude Code</span>
+          </span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Main Studio -->
+    <main class="main-area" id="dropZone">
+      <!-- Glassmorphism Top Header -->
+      <header class="topbar glass">
+        <div class="topbar-left">
+          <button
+            class="icon-btn"
+            id="btnToggleSidebar"
+            title="Mostrar u ocultar barra lateral"
+            aria-label="Mostrar u ocultar barra lateral"
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.35"/>
+              <path d="M5.5 2.5V13.5" stroke="currentColor" stroke-width="1.35"/>
+            </svg>
+          </button>
+
+          <div class="active-ws-info">
+            <div class="active-ws-title-row">
+              <span class="active-ws-name" id="activeWsName">Sin workspace seleccionado</span>
+
+              <!-- Git Branch Indicator Badge -->
+              <span class="branch-badge hidden" id="gitBranchBadge" title="Rama Git actual">
+                <svg class="branch-icon" width="13" height="13" aria-hidden="true"><use href="#icon-git-branch"></use></svg>
+                <span id="gitBranchText">main</span>
+              </span>
+
+              <!-- Quick "+ Nueva rama" CTA when on main/master -->
+              <button
+                type="button"
+                class="btn-branch-new hidden"
+                id="btnNewBranch"
+                title="Crear y cambiar a una rama feat/<nombre> antes de ejecutar Build"
+              >
+                <svg width="12" height="12" aria-hidden="true"><use href="#icon-plus"></use></svg>
+                <span>Nueva rama</span>
+              </button>
+            </div>
+            <span class="active-ws-path" id="activeWsPath">Selecciona o crea un proyecto en la barra lateral</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="active-engine-indicator" id="headerEngineChip" title="Motor activo de la fase seleccionada">
+            <svg width="14" height="14" id="headerEngineIcon" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+            <span id="headerEngineLabel">Gemini AI Pro</span>
+          </div>
+
+          <button
+            class="icon-btn"
+            id="btnThemeToggle"
+            title="Cambiar tema oscuro / claro"
+            aria-label="Cambiar tema oscuro o claro"
+          >
+            <svg width="16" height="16" id="themeToggleIcon" aria-hidden="true"><use href="#icon-sun"></use></svg>
+          </button>
+
+          <button class="btn btn-ghost btn-sm btn-icon-label" id="btnClearChat" title="Limpiar historial de este proyecto">
+            <svg width="14" height="14" aria-hidden="true"><use href="#icon-trash"></use></svg>
+            <span>Limpiar</span>
+          </button>
+
+          <button
+            class="btn btn-secondary btn-sm btn-icon-label"
+            id="btnToggleInspector"
+            title="Mostrar u ocultar Inspector de artefactos (Cmd+1..6)"
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.35"/>
+              <path d="M10.5 2.5V13.5" stroke="currentColor" stroke-width="1.35"/>
+            </svg>
+            <span>Artefactos</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Visual 7-Phase Interactive Pipeline Stepper -->
+      <div class="pipeline-bar glass" id="pipelineBar">
+        <div class="pipeline-steps" id="pipelineSteps" role="navigation" aria-label="Fases del pipeline">
+          <button class="step-pill" data-mode="discover" title="Fase 1 · Discover (Office Hours con Gemini)">
+            <span class="step-icon-wrap">
+              <svg class="step-svg" width="14" height="14" aria-hidden="true"><use href="#icon-phase-discover"></use></svg>
+              <svg class="step-check" width="13" height="13" aria-hidden="true"><use href="#icon-check"></use></svg>
+            </span>
+            <span class="step-num">1</span>
+            <span class="step-label">Discover</span>
+          </button>
+
+          <span class="step-connector" aria-hidden="true"></span>
+
+          <button class="step-pill" data-mode="spec" title="Fase 2 · Especificación Técnica (Gemini)">
+            <span class="step-icon-wrap">
+              <svg class="step-svg" width="14" height="14" aria-hidden="true"><use href="#icon-phase-spec"></use></svg>
+              <svg class="step-check" width="13" height="13" aria-hidden="true"><use href="#icon-check"></use></svg>
+            </span>
+            <span class="step-num">2</span>
+            <span class="step-label">Spec</span>
+          </button>
+
+          <span class="step-connector" aria-hidden="true"></span>
+
+          <button class="step-pill" data-mode="plan" title="Fase 3 · Plan Atómico (Gemini / Sonnet / Opus)">
+            <span class="step-icon-wrap">
+              <svg class="step-svg" width="14" height="14" aria-hidden="true"><use href="#icon-phase-plan"></use></svg>
+              <svg class="step-check" width="13" height="13" aria-hidden="true"><use href="#icon-check"></use></svg>
+            </span>
+            <span class="step-num">3</span>
+            <span class="step-label">Plan</span>
+          </button>
+
+          <span class="step-connector" aria-hidden="true"></span>
+
+          <button class="step-pill" data-mode="test-gen" title="Fase 4 · Generación de Tests TDD (Gemini)">
+            <span class="step-icon-wrap">
+              <svg class="step-svg" width="14" height="14" aria-hidden="true"><use href="#icon-phase-tests"></use></svg>
+              <svg class="step-check" width="13" height="13" aria-hidden="true"><use href="#icon-check"></use></svg>
+            </span>
+            <span class="step-num">4</span>
+            <span class="step-label">Tests</span>
+          </button>
+
+          <span class="step-connector" aria-hidden="true"></span>
+
+          <button class="step-pill" data-mode="build" title="Fase 5 · Build Quirúrgico (Gemini AI Pro / Claude Sonnet / Claude Opus)">
+            <span class="step-icon-wrap">
+              <svg class="step-svg" width="14" height="14" aria-hidden="true"><use href="#icon-phase-build"></use></svg>
+              <svg class="step-check" width="13" height="13" aria-hidden="true"><use href="#icon-check"></use></svg>
+            </span>
+            <span class="step-num">5</span>
+            <span class="step-label">Build</span>
+          </button>
+
+          <span class="step-connector" aria-hidden="true"></span>
+
+          <button class="step-pill" data-mode="qa" title="Fase 6 · QA Funcional (Gemini / Sonnet / Opus)">
+            <span class="step-icon-wrap">
+              <svg class="step-svg" width="14" height="14" aria-hidden="true"><use href="#icon-phase-qa"></use></svg>
+              <svg class="step-check" width="13" height="13" aria-hidden="true"><use href="#icon-check"></use></svg>
+            </span>
+            <span class="step-num">6</span>
+            <span class="step-label">QA</span>
+          </button>
+
+          <span class="step-connector" aria-hidden="true"></span>
+
+          <button class="step-pill" data-mode="audit" title="Fase 7 · Auditoría de Diff contra Spec (Gemini)">
+            <span class="step-icon-wrap">
+              <svg class="step-svg" width="14" height="14" aria-hidden="true"><use href="#icon-phase-audit"></use></svg>
+              <svg class="step-check" width="13" height="13" aria-hidden="true"><use href="#icon-check"></use></svg>
+            </span>
+            <span class="step-num">7</span>
+            <span class="step-label">Audit</span>
+          </button>
+        </div>
+
+        <button class="btn btn-tinted btn-sm" id="btnNextPhase" title="Avanzar a la siguiente fase recomendada">
+          <span>Siguiente fase</span>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.5 8H12.5M8.5 4L12.5 8L8.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Chat Stream -->
+      <section class="chat-messages" id="chatMessages" aria-live="polite">
+        <div class="welcome-card" id="welcomeCard">
+          <div class="welcome-hero">
+            <div class="welcome-logo-cluster">
+              <svg width="38" height="38" aria-hidden="true"><use href="#icon-factory-logo"></use></svg>
+              <div class="welcome-agents-pill">
+                <svg width="15" height="15" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+                <span>+</span>
+                <svg width="15" height="15" aria-hidden="true"><use href="#icon-claude"></use></svg>
+              </div>
+            </div>
+            <div>
+              <h1>AI Software Factory</h1>
+              <p class="welcome-lead">Orquestación híbrida de 7 fases con <strong>Gemini (AI Pro)</strong> y <strong>Claude Code (Sonnet / Opus)</strong> diseñada para máxima precisión TDD y ahorro de cuota.</p>
+            </div>
+          </div>
+
+          <div class="welcome-grid">
+            <div class="welcome-phase-card" data-jump-mode="discover">
+              <div class="wpc-top">
+                <svg width="16" height="16" aria-hidden="true"><use href="#icon-phase-discover"></use></svg>
+                <span class="wpc-title">1–2. Discover &amp; Spec</span>
+                <svg class="wpc-engine" width="13" height="13" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+              </div>
+              <p>Clarifica requisitos críticos en <code>intent.md</code> y contratos verificables en <code>spec.md</code>.</p>
+            </div>
+
+            <div class="welcome-phase-card" data-jump-mode="plan">
+              <div class="wpc-top">
+                <svg width="16" height="16" aria-hidden="true"><use href="#icon-phase-plan"></use></svg>
+                <span class="wpc-title">3–4. Plan &amp; Tests TDD</span>
+                <svg class="wpc-engine" width="13" height="13" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+              </div>
+              <p>Descompone tareas atómicas en <code>plan.md</code> y genera la suite TDD inicial en rojo.</p>
+            </div>
+
+            <div class="welcome-phase-card" data-jump-mode="build">
+              <div class="wpc-top">
+                <svg width="16" height="16" aria-hidden="true"><use href="#icon-phase-build"></use></svg>
+                <span class="wpc-title">5. Build Multi-Motor</span>
+                <span class="wpc-dual">
+                  <svg width="13" height="13" aria-hidden="true"><use href="#icon-claude"></use></svg>
+                  <svg width="13" height="13" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+                </span>
+              </div>
+              <p>Implementación quirúrgica tarea por tarea eligiendo <strong>Gemini AI Pro</strong>, <strong>Sonnet</strong> u <strong>Opus</strong>.</p>
+            </div>
+
+            <div class="welcome-phase-card" data-jump-mode="qa">
+              <div class="wpc-top">
+                <svg width="16" height="16" aria-hidden="true"><use href="#icon-phase-qa"></use></svg>
+                <span class="wpc-title">6–7. QA &amp; Audit Final</span>
+                <svg class="wpc-engine" width="13" height="13" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+              </div>
+              <p>Pruebas funcionales en <code>qa-report.md</code> y auditoría estricta de <code>git diff</code> frente a <code>spec.md</code>.</p>
+            </div>
+          </div>
+
+          <div class="welcome-shortcuts">
+            <span><kbd>Cmd</kbd>+<kbd>V</kbd> pegar capturas, archivos o logs</span>
+            <span><kbd>Cmd</kbd>+<kbd>Enter</kbd> ejecutar fase</span>
+            <span><kbd>Cmd</kbd>+<kbd>1..6</kbd> abrir artefactos</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Striking Drag & Drop Overlay -->
+      <div class="drop-overlay" id="dropOverlay" aria-hidden="true">
+        <div class="drop-overlay-box glass">
+          <div class="drop-icon-circle">
+            <svg width="28" height="28" aria-hidden="true"><use href="#icon-paperclip"></use></svg>
+          </div>
+          <div class="drop-title">Suelta archivos o capturas aquí</div>
+          <div class="drop-sub">Se guardarán en <code>docs/factory/attachments/</code> con vista previa instantánea</div>
+        </div>
+      </div>
+
+      <!-- Floating Claude-Desktop-Style Composer -->
+      <footer class="composer-wrap">
+        <div class="composer-box glass" id="composerBox">
+          <!-- Attached Files Chips (with Image Thumbnails) -->
+          <div class="attachments-bar" id="attachmentsBar"></div>
+
+          <!-- Long plain text paste conversion banner -->
+          <div class="paste-banner hidden" id="pasteLongBanner" role="status">
+            <div class="paste-banner-info">
+              <svg width="15" height="15" aria-hidden="true"><use href="#icon-file"></use></svg>
+              <span id="pasteLongText">Pegaste un texto extenso. ¿Convertirlo en adjunto <code>.txt</code>?</span>
+            </div>
+            <div class="paste-banner-actions">
+              <button type="button" class="btn btn-tinted btn-sm" id="btnConvertPasteToFile">Convertir a .txt</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnKeepPasteText">Mantener texto</button>
+            </div>
+          </div>
+
+          <textarea
+            id="promptInput"
+            rows="2"
+            aria-label="Prompt para la fase actual"
+            placeholder="Describe tu requerimiento, añade notas para el agente o pega capturas con Cmd+V…"
+          ></textarea>
+
+          <div class="composer-toolbar">
+            <div class="toolbar-controls">
+              <input type="file" id="fileInput" multiple hidden />
+              <button
+                class="icon-btn composer-attach-btn"
+                id="btnAttach"
+                title="Adjuntar archivos o imágenes (Cmd+V / Arrastrar)"
+                aria-label="Adjuntar archivos"
+              >
+                <svg width="16" height="16" aria-hidden="true"><use href="#icon-paperclip"></use></svg>
+              </button>
+
+              <!-- Phase Selector -->
+              <div class="select-wrap">
+                <select id="modeSelect" class="studio-select" aria-label="Selector de fase">
+                  <option value="discover">1 · Discover</option>
+                  <option value="spec">2 · Spec</option>
+                  <option value="plan">3 · Plan Atómico</option>
+                  <option value="test-gen">4 · Tests TDD</option>
+                  <option value="build">5 · Build</option>
+                  <option value="qa">6 · QA Funcional</option>
+                  <option value="audit">7 · Audit Final</option>
+                </select>
+              </div>
+
+              <!-- Visual Multi-Engine Selector (Active on Plan, Build & QA) -->
+              <div class="engine-segmented hidden" id="agentSegmented" role="group" aria-label="Selector de motor IA">
+                <button type="button" class="engine-btn" data-agent="gemini" title="Gemini (AI Pro) vía agy">
+                  <svg width="13" height="13" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+                  <span>Gemini Pro</span>
+                </button>
+                <button type="button" class="engine-btn" data-agent="sonnet" title="Claude Sonnet (Rápido y quirúrgico)">
+                  <svg width="13" height="13" aria-hidden="true"><use href="#icon-claude"></use></svg>
+                  <span>Sonnet</span>
+                </button>
+                <button type="button" class="engine-btn" data-agent="opus" title="Claude Opus (Razonamiento complejo)">
+                  <svg width="13" height="13" aria-hidden="true"><use href="#icon-claude"></use></svg>
+                  <span>Opus</span>
+                </button>
+              </div>
+
+              <!-- Read-only Engine Badge for Gemini-dedicated phases (Discover, Spec, Tests, Audit) -->
+              <div class="engine-fixed-pill" id="engineFixedBadge" title="Esta fase utiliza Gemini (AI Pro)">
+                <svg width="13" height="13" aria-hidden="true"><use href="#icon-gemini"></use></svg>
+                <span>Gemini Pro</span>
+              </div>
+
+              <!-- Effort Segmented Control -->
+              <div class="segmented" id="effortSegmented" role="group" aria-label="Nivel de esfuerzo">
+                <button type="button" class="seg-btn" data-effort="low" title="Esfuerzo Bajo (Rápido / ahorro)">Bajo</button>
+                <button type="button" class="seg-btn active" data-effort="medium" title="Esfuerzo Medio (Equilibrado)">Medio</button>
+                <button type="button" class="seg-btn" data-effort="high" title="Esfuerzo Alto (Análisis profundo)">Alto</button>
+                <button type="button" class="seg-btn" data-effort="max" title="Esfuerzo Máximo (Exhaustivo)">Máx</button>
+              </div>
+
+              <!-- Build --all checkbox -->
+              <label class="build-all-toggle hidden" id="buildAllWrap" title="Implementar secuencialmente todas las tareas [ ] pendientes">
+                <input type="checkbox" id="buildAllCheck" />
+                <span>--all</span>
+              </label>
+            </div>
+
+            <div class="toolbar-actions">
+              <button class="btn btn-danger btn-sm btn-icon-label hidden" id="btnStop" title="Detener ejecución actual">
+                <svg width="12" height="12" aria-hidden="true"><use href="#icon-stop"></use></svg>
+                <span>Detener</span>
+              </button>
+              <button class="btn-send-studio" id="btnSend" title="Ejecutar fase (Cmd+Enter)" aria-label="Ejecutar fase">
+                <span>Ejecutar</span>
+                <svg width="15" height="15" aria-hidden="true"><use href="#icon-send"></use></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Right Artifacts Inspector -->
+    <aside class="inspector" id="inspector" aria-label="Inspector de artefactos">
+      <div class="inspector-header">
+        <div class="tabs" role="tablist" aria-label="Artefactos del proyecto">
+          <button class="tab" data-tab="intent" title="docs/factory/intent.md (Cmd+1)">intent</button>
+          <button class="tab active" data-tab="spec" title="docs/factory/spec.md (Cmd+2)">spec</button>
+          <button class="tab" data-tab="plan" title="docs/factory/plan.md (Cmd+3)">plan</button>
+          <button class="tab" data-tab="qa" title="docs/factory/qa-report.md (Cmd+4)">qa</button>
+          <button class="tab" data-tab="diff" title="Git Status &amp; Diff (Cmd+5)">diff</button>
+          <button class="tab" data-tab="attachments" title="Archivos adjuntos (Cmd+6)">adjuntos</button>
+        </div>
+        <button class="icon-btn" id="btnRefreshArtifacts" title="Refrescar artefactos y estado Git" aria-label="Refrescar artefactos">
+          <svg width="15" height="15" aria-hidden="true"><use href="#icon-refresh"></use></svg>
+        </button>
+      </div>
+
+      <div class="inspector-body">
+        <!-- INTENT.MD -->
+        <div class="tab-panel" id="panel-intent">
+          <div class="panel-actions">
+            <div class="segmented seg-xs" data-preview-toggle="intent">
+              <button type="button" class="seg-btn active" data-view="preview">
+                <svg width="12" height="12" aria-hidden="true"><use href="#icon-eye"></use></svg>
+                <span>Vista</span>
+              </button>
+              <button type="button" class="seg-btn" data-view="edit">
+                <svg width="12" height="12" aria-hidden="true"><use href="#icon-pen"></use></svg>
+                <span>Editar</span>
+              </button>
+            </div>
+            <div class="panel-btn-group">
+              <span class="save-status" id="intentSaveStatus"></span>
+              <button class="btn btn-secondary btn-xs" id="btnSaveIntent">Guardar</button>
+            </div>
+          </div>
+          <div class="artifact-preview" id="intentPreview"></div>
+          <textarea id="intentEditor" class="code-editor hidden" spellcheck="false" aria-label="Editor de intent.md" placeholder="Aquí aparecerá docs/factory/intent.md…"></textarea>
+        </div>
+
+        <!-- SPEC.MD -->
+        <div class="tab-panel active" id="panel-spec">
+          <div class="panel-actions">
+            <div class="segmented seg-xs" data-preview-toggle="spec">
+              <button type="button" class="seg-btn active" data-view="preview">
+                <svg width="12" height="12" aria-hidden="true"><use href="#icon-eye"></use></svg>
+                <span>Vista</span>
+              </button>
+              <button type="button" class="seg-btn" data-view="edit">
+                <svg width="12" height="12" aria-hidden="true"><use href="#icon-pen"></use></svg>
+                <span>Editar</span>
+              </button>
+            </div>
+            <div class="panel-btn-group">
+              <span class="save-status" id="specSaveStatus"></span>
+              <button class="btn btn-secondary btn-xs" id="btnSaveSpec">Guardar</button>
+            </div>
+          </div>
+          <div class="artifact-preview" id="specPreview"></div>
+          <textarea id="specEditor" class="code-editor hidden" spellcheck="false" aria-label="Editor de spec.md" placeholder="Aquí aparecerá docs/factory/spec.md…"></textarea>
+        </div>
+
+        <!-- PLAN.MD -->
+        <div class="tab-panel" id="panel-plan">
+          <div class="panel-actions">
+            <div class="segmented seg-xs" id="planViewSegmented">
+              <button type="button" class="seg-btn active" data-plan-view="checklist">Tareas</button>
+              <button type="button" class="seg-btn" data-plan-view="preview">Markdown</button>
+              <button type="button" class="seg-btn" data-plan-view="edit">Editar</button>
+            </div>
+            <div class="panel-btn-group">
+              <span class="save-status" id="planProgressLabel">0 / 0</span>
+              <button class="btn btn-secondary btn-xs hidden" id="btnSavePlan">Guardar</button>
+            </div>
+          </div>
+          <div class="plan-progress-track" aria-hidden="true">
+            <div class="plan-progress-fill" id="planProgressFill" style="width:0%"></div>
+          </div>
+          <div class="plan-checklist" id="planChecklist">
+            <div class="empty-hint">No hay tareas definidas en docs/factory/plan.md</div>
+          </div>
+          <div class="artifact-preview hidden" id="planPreview"></div>
+          <textarea id="planEditor" class="code-editor hidden" spellcheck="false" aria-label="Editor de plan.md" placeholder="Aquí aparecerá docs/factory/plan.md…"></textarea>
+        </div>
+
+        <!-- QA-REPORT.MD -->
+        <div class="tab-panel" id="panel-qa">
+          <div class="panel-actions">
+            <div class="segmented seg-xs" data-preview-toggle="qa">
+              <button type="button" class="seg-btn active" data-view="preview">
+                <svg width="12" height="12" aria-hidden="true"><use href="#icon-eye"></use></svg>
+                <span>Vista</span>
+              </button>
+              <button type="button" class="seg-btn" data-view="edit">
+                <svg width="12" height="12" aria-hidden="true"><use href="#icon-pen"></use></svg>
+                <span>Editar</span>
+              </button>
+            </div>
+            <div class="panel-btn-group">
+              <span class="save-status" id="qaSaveStatus"></span>
+              <button class="btn btn-secondary btn-xs" id="btnSaveQa">Guardar</button>
+            </div>
+          </div>
+          <div class="artifact-preview" id="qaPreview"></div>
+          <textarea id="qaEditor" class="code-editor hidden" spellcheck="false" aria-label="Editor de qa-report.md" placeholder="Aquí aparecerá docs/factory/qa-report.md…"></textarea>
+        </div>
+
+        <!-- GIT DIFF -->
+        <div class="tab-panel" id="panel-diff">
+          <div class="git-status-box" id="gitStatusBox"></div>
+          <div class="diff-viewer" id="diffViewer">Sin cambios en git.</div>
+        </div>
+
+        <!-- ATTACHMENTS -->
+        <div class="tab-panel" id="panel-attachments">
+          <div class="attachments-list" id="inspectorAttachmentsList">
+            <div class="empty-hint">No hay archivos en docs/factory/attachments/</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Modal: Open Existing Folder -->
+  <div class="modal-backdrop hidden" id="modalOpenFolder" role="dialog" aria-modal="true" aria-labelledby="modalOpenTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <svg width="18" height="18" aria-hidden="true"><use href="#icon-folder"></use></svg>
+          <h2 id="modalOpenTitle">Abrir carpeta existente</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close="modalOpenFolder" aria-label="Cerrar diálogo">
+          <svg width="16" height="16" aria-hidden="true"><use href="#icon-close"></use></svg>
+        </button>
+      </div>
+      <form id="formOpenFolder">
+        <label class="field-label" for="openFolderPath">Ruta local del proyecto</label>
+        <div class="input-with-btn">
+          <input
+            type="text"
+            id="openFolderPath"
+            class="text-input"
+            placeholder="~/Projects/mi-proyecto"
+            required
+          />
+          <button type="button" class="btn btn-secondary btn-sm" id="btnPickOpenFolder">Finder…</button>
+        </div>
+        <p class="field-hint">Si no contiene <code>docs/factory</code>, ejecutará <code>factory init</code> automáticamente.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost modal-close" data-close="modalOpenFolder">Cancelar</button>
+          <button type="submit" class="btn btn-prominent">Abrir workspace</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Create New Project -->
+  <div class="modal-backdrop hidden" id="modalNewProject" role="dialog" aria-modal="true" aria-labelledby="modalNewTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <svg width="18" height="18" aria-hidden="true"><use href="#icon-folder-plus"></use></svg>
+          <h2 id="modalNewTitle">Crear proyecto nuevo</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close="modalNewProject" aria-label="Cerrar diálogo">
+          <svg width="16" height="16" aria-hidden="true"><use href="#icon-close"></use></svg>
+        </button>
+      </div>
+      <form id="formNewProject">
+        <label class="field-label" for="newProjectBase">Ruta base destino</label>
+        <div class="input-with-btn">
+          <input
+            type="text"
+            id="newProjectBase"
+            class="text-input"
+            list="basePathsList"
+            placeholder="~/Projects"
+            required
+          />
+          <button type="button" class="btn btn-secondary btn-sm" id="btnPickNewBase">Finder…</button>
+        </div>
+        <datalist id="basePathsList"></datalist>
+
+        <label class="field-label" for="newProjectName">Nombre de la carpeta</label>
+        <input
+          type="text"
+          id="newProjectName"
+          class="text-input"
+          placeholder="mi-nuevo-servicio"
+          required
+        />
+
+        <label class="field-label" for="newProjectStack">Stack inicial para GEMINI.md (opcional)</label>
+        <input
+          type="text"
+          id="newProjectStack"
+          class="text-input"
+          placeholder="Ej: TypeScript + Node 24 + Vitest / Python + FastAPI + pytest"
+        />
+
+        <p class="field-hint">Inicializa Git, permisos <code>.claude/settings.json</code> y exclusiones locales en <code>.git/info/exclude</code>.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost modal-close" data-close="modalNewProject">Cancelar</button>
+          <button type="submit" class="btn btn-prominent">Crear proyecto</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Create New Git Branch -->
+  <div class="modal-backdrop hidden" id="modalNewBranch" role="dialog" aria-modal="true" aria-labelledby="modalBranchTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <svg width="18" height="18" aria-hidden="true"><use href="#icon-git-branch"></use></svg>
+          <h2 id="modalBranchTitle">Crear y cambiar a nueva rama</h2>
+        </div>
+        <button class="icon-btn modal-close" data-close="modalNewBranch" aria-label="Cerrar diálogo">
+          <svg width="16" height="16" aria-hidden="true"><use href="#icon-close"></use></svg>
+        </button>
+      </div>
+      <form id="formNewBranch">
+        <label class="field-label" for="newBranchInput">Nombre de la rama (<code>git checkout -b</code>)</label>
+        <input
+          type="text"
+          id="newBranchInput"
+          class="text-input mono-input"
+          placeholder="feat/nueva-funcionalidad"
+          required
+        />
+        <p class="field-hint">Si escribes solo el nombre (ej. <code>pagos-stripe</code>), se añadirá el prefijo <code>feat/</code> automáticamente.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost modal-close" data-close="modalNewBranch">Cancelar</button>
+          <button type="submit" class="btn btn-prominent">Crear rama</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm Build on Protected Branch (main / master) -->
+  <div class="modal-backdrop hidden" id="modalConfirmProtected" role="dialog" aria-modal="true" aria-labelledby="modalProtectedTitle">
+    <div class="modal modal-warning">
+      <div class="modal-header">
+        <div class="modal-title-group warning-text">
+          <svg width="19" height="19" aria-hidden="true"><use href="#icon-alert"></use></svg>
+          <h2 id="modalProtectedTitle">Rama principal detectada</h2>
+        </div>
+        <button class="icon-btn" id="btnProtectedClose" aria-label="Cerrar diálogo">
+          <svg width="16" height="16" aria-hidden="true"><use href="#icon-close"></use></svg>
+        </button>
+      </div>
+      <p class="modal-body-copy">
+        Estás a punto de ejecutar <strong id="protectedBuildLabel">Build</strong> directamente sobre la rama
+        <code id="protectedBranchLabel">main</code>. Se recomienda trabajar sobre una rama <code>feat/…</code> para mantener limpio el historial principal.
+      </p>
+      <div class="modal-actions modal-actions-spread">
+        <button type="button" class="btn btn-ghost" id="btnProtectedCancel">Cancelar</button>
+        <div class="modal-actions-right">
+          <button type="button" class="btn btn-amber" id="btnProtectedRunAnyway">Ejecutar en rama actual</button>
+          <button type="button" class="btn btn-prominent btn-icon-label" id="btnProtectedCreateBranch">
+            <svg width="14" height="14" aria-hidden="true"><use href="#icon-git-branch"></use></svg>
+            <span>+ Crear rama feat/…</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>
