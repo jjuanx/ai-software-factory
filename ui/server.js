@@ -225,6 +225,8 @@ function saveFactoryConfig(nextConfig) {
 }
 
 function summarizeRun(run) {
+  const rawPreview = (run.assistantText || run.logsText || '').trim();
+  const previewTail = rawPreview.length > 320 ? `…${rawPreview.slice(-320)}` : rawPreview;
   return {
     runId: run.runId,
     workspace: run.workspace,
@@ -237,6 +239,7 @@ function summarizeRun(run) {
     endedAt: run.endedAt,
     exitCode: run.exitCode,
     signal: run.signal,
+    previewTail,
   };
 }
 

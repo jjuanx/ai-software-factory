@@ -65,6 +65,23 @@
     }
   }
 
+  function loadSavedOpenTabs() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem('ai-factory:open-tabs') || '[]');
+      return Array.isArray(parsed) ? parsed.filter((p) => typeof p === 'string' && p.trim()) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveOpenTabs(tabs) {
+    try {
+      localStorage.setItem('ai-factory:open-tabs', JSON.stringify(tabs.slice(0, 16)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
   const state = {
     theme: localStorage.getItem('ai-factory:theme') || 'dark',
     activeWorkspace: null,
@@ -92,14 +109,11 @@
     projectRoots: [],
     autopilot: { enabled: false, pauseAfter: ['discover', 'spec'], buildAll: true },
     autopilotTimerId: null,
-    splitOpen: false,
-    paneB: {
-      workspace: null,
-      runId: null,
-      abortController: null,
-      startMs: 0,
-      timerId: null,
-    },
+    openTabs: loadSavedOpenTabs(),
+    gridOpen: false,
+    gridFilter: 'all',
+    allRunsList: [],
+    unseenDoneWorkspaces: new Set(),
     settingsDraft: null,
     pendingLongPasteText: null,
     afterBranchCreatedCallback: null,
@@ -121,24 +135,15 @@
     btnWorktreesLabel: document.getElementById('btnWorktreesLabel'),
     presetQuickSelect: document.getElementById('presetQuickSelect'),
     btnOpenSettings: document.getElementById('btnOpenSettings'),
-    btnToggleSplit: document.getElementById('btnToggleSplit'),
+    btnToggleGrid: document.getElementById('btnToggleGrid'),
+    btnTabBarGrid: document.getElementById('btnTabBarGrid'),
+    sessionTabsList: document.getElementById('sessionTabsList'),
+    missionGridView: document.getElementById('missionGridView'),
+    missionGridFilters: document.getElementById('missionGridFilters'),
+    missionGridCards: document.getElementById('missionGridCards'),
+    activeSessionView: document.getElementById('activeSessionView'),
     btnAutopilotToggle: document.getElementById('btnAutopilotToggle'),
     btnAutopilotLabel: document.getElementById('btnAutopilotLabel'),
-    workspacePanes: document.getElementById('workspacePanes'),
-    splitterPaneSplit: document.getElementById('splitterPaneSplit'),
-    paneSecondary: document.getElementById('paneSecondary'),
-    paneBWorkspaceSelect: document.getElementById('paneBWorkspaceSelect'),
-    paneBModeSelect: document.getElementById('paneBModeSelect'),
-    paneBAgentSelect: document.getElementById('paneBAgentSelect'),
-    paneBEffortSelect: document.getElementById('paneBEffortSelect'),
-    paneBBuildAll: document.getElementById('paneBBuildAll'),
-    paneBMessages: document.getElementById('paneBMessages'),
-    paneBPromptInput: document.getElementById('paneBPromptInput'),
-    btnPaneBSend: document.getElementById('btnPaneBSend'),
-    btnPaneBStop: document.getElementById('btnPaneBStop'),
-    btnPaneBFocus: document.getElementById('btnPaneBFocus'),
-    btnPaneBClear: document.getElementById('btnPaneBClear'),
-    btnPaneBClose: document.getElementById('btnPaneBClose'),
     splitterLeft: document.getElementById('splitterLeft'),
     splitterRight: document.getElementById('splitterRight'),
     headerEngineChip: document.getElementById('headerEngineChip'),
@@ -1116,13 +1121,14 @@
     }
   }
 
-  async function refreshArtifacts() {
+  async function refreshArtifacts(options = {}) {
     if (!state.activeWorkspace) {
       state.gitInfo = null;
       renderGitBranchUI();
       return null;
     }
 
+    const force = Boolean(options && options.force);
     try {
       const [data] = await Promise.all([
         apiJson(`/api/artifacts?workspace=${encodeURIComponent(state.activeWorkspace)}`),
@@ -1132,22 +1138,26 @@
 
       state.lastArtifacts = data;
 
-      if (!state.dirty.intent) {
+      if (force || !state.dirty.intent) {
         el.intentEditor.value = data.intent || '';
         el.intentSaveStatus.textContent = '';
+        state.dirty.intent = false;
         syncArtifactViewMode('intent');
       }
-      if (!state.dirty.spec) {
+      if (force || !state.dirty.spec) {
         el.specEditor.value = data.spec || '';
         el.specSaveStatus.textContent = '';
+        state.dirty.spec = false;
         syncArtifactViewMode('spec');
       }
-      if (!state.dirty.plan) {
+      if (force || !state.dirty.plan) {
         el.planEditor.value = data.plan || '';
+        state.dirty.plan = false;
       }
-      if (!state.dirty.qa) {
+      if (force || !state.dirty.qa) {
         el.qaEditor.value = data.qaReport || '';
         el.qaSaveStatus.textContent = '';
+        state.dirty.qa = false;
         syncArtifactViewMode('qa');
       }
 
@@ -1283,7 +1293,6 @@
             ${worktrees.length > 0 ? `<span class="ws-wt-toggle" data-wt-toggle title="Mostrar/ocultar ${worktrees.length} worktree(s)">${isExpanded ? '▾' : '▸'} ${worktrees.length} wt</span>` : ''}
             ${ws.initialized ? '<span class="badge factory">factory</span>' : ''}
             ${ws.isGit && worktrees.length === 0 ? '<span class="badge">git</span>' : ''}
-            <span class="ws-split-open-btn" data-open-pane-b title="Abrir en Panel 2 (Split View)">2</span>
           </span>
         </div>
         <div class="ws-path">${escapeHtml(ws.branch ? `${ws.branch} · ${ws.path}` : ws.path)}</div>
@@ -1299,14 +1308,6 @@
             state.expandedProjects.add(ws.path);
           }
           renderWorkspaces();
-        });
-      }
-
-      const splitBtn = btn.querySelector('[data-open-pane-b]');
-      if (splitBtn) {
-        splitBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          openWorkspaceInPaneB(ws.path);
         });
       }
 
@@ -1338,16 +1339,8 @@
             </span>
             <span class="ws-badges">
               ${wtRun ? `<span class="badge running"><span class="badge-pulse-dot"></span>${escapeHtml(wtRun.mode)}</span>` : ''}
-              <span class="ws-split-open-btn" data-open-pane-b title="Abrir este worktree en Panel 2">2</span>
             </span>
           `;
-          const wtSplitBtn = wtBtn.querySelector('[data-open-pane-b]');
-          if (wtSplitBtn) {
-            wtSplitBtn.addEventListener('click', (e) => {
-              e.stopPropagation();
-              openWorkspaceInPaneB(wt.path);
-            });
-          }
           wtBtn.addEventListener('click', () => selectWorkspace(wt.path));
           list.appendChild(wtBtn);
         }
@@ -1356,16 +1349,26 @@
 
       el.workspaceList.appendChild(group);
     }
-    populatePaneBWorkspaceSelect();
+    renderSessionTabs();
+    if (state.gridOpen) renderMissionGrid();
   }
 
   async function refreshRunsStatus() {
     try {
       const data = await apiJson('/api/runs');
+      const prevRunning = new Set(state.activeRunsByWorkspace.keys());
       const nextMap = new Map();
-      for (const r of data.runs || []) {
+      state.allRunsList = Array.isArray(data.runs) ? data.runs : [];
+      for (const r of state.allRunsList) {
         if (r.status === 'running') {
           nextMap.set(r.workspace, r);
+          ensureOpenTab(r.workspace);
+        }
+      }
+      // Mark background workspaces that just finished while user wasn't looking (Herdr purple "Done" dot)
+      for (const wsPath of prevRunning) {
+        if (!nextMap.has(wsPath) && wsPath !== state.activeWorkspace) {
+          state.unseenDoneWorkspaces.add(wsPath);
         }
       }
       state.activeRunsByWorkspace = nextMap;
@@ -1374,12 +1377,12 @@
       if (nextMap.size > 0 && !state.runsPollTimerId) {
         state.runsPollTimerId = setInterval(() => {
           refreshRunsStatus();
-        }, 3500);
+        }, 2500);
       } else if (nextMap.size === 0 && state.runsPollTimerId) {
         clearInterval(state.runsPollTimerId);
         state.runsPollTimerId = null;
       }
-      return data.runs || [];
+      return state.allRunsList;
     } catch {
       return [];
     }
@@ -1564,17 +1567,20 @@
     }
   }
 
-  async function refreshWorkspaces() {
+  async function refreshWorkspaces(options = {}) {
     const data = await apiJson('/api/workspaces');
     state.activeWorkspace = data.activeWorkspace;
     state.workspaces = data.workspaces || [];
     state.basePaths = data.basePaths || [];
+    if (state.activeWorkspace) ensureOpenTab(state.activeWorkspace);
     await refreshRunsStatus();
     renderBasePathsDatalist();
     updateHeaderWorkspace();
-    renderChatForWorkspace();
+    if (!options.keepActiveChat) {
+      renderChatForWorkspace();
+    }
     if (state.activeWorkspace) {
-      await refreshArtifacts();
+      await refreshArtifacts({ force: Boolean(options.forceArtifacts) });
       reattachWorkspaceRunIfAny(state.activeWorkspace);
     } else {
       renderGitBranchUI();
@@ -1593,6 +1599,9 @@
       });
       state.activeWorkspace = data.workspace.path;
       state.workspaces = data.state.workspaces || [];
+      state.unseenDoneWorkspaces.delete(state.activeWorkspace);
+      ensureOpenTab(state.activeWorkspace);
+      if (state.gridOpen) setMissionGridOpen(false);
       state.pendingAttachments = [];
       state.dirty = { intent: false, spec: false, plan: false, qa: false };
       renderPendingAttachments();
@@ -2189,7 +2198,6 @@
         buildAll: config.autopilot.buildAll !== false,
       };
     }
-    syncPaneBModeDefaults();
     updatePipelineUI();
   }
 
@@ -2383,439 +2391,224 @@
   }
 
   /* ========================
-     SPLIT VIEW MULTI-SESSION (PANE B)
+     HERDR-STYLE SESSION TABS & MISSION CONTROL GRID (Ctrl+G)
      ======================== */
-  function flattenAllWorkspaces() {
-    const flat = [];
-    for (const ws of state.workspaces) {
-      flat.push({ path: ws.path, label: `${ws.name}${ws.branch ? ` (${ws.branch})` : ''}` });
-      if (Array.isArray(ws.worktrees)) {
-        for (const wt of ws.worktrees) {
-          flat.push({ path: wt.path, label: `  ↳ ${ws.name} · ${wt.branch || wt.name}` });
-        }
-      }
-    }
-    return flat;
-  }
-
-  function populatePaneBWorkspaceSelect() {
-    if (!el.paneBWorkspaceSelect) return;
-    const flat = flattenAllWorkspaces();
-    const prev = state.paneB.workspace;
-    el.paneBWorkspaceSelect.innerHTML = '';
-    if (!flat.length) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = 'Sin proyectos';
-      el.paneBWorkspaceSelect.appendChild(opt);
-      return;
-    }
-    for (const item of flat) {
-      const opt = document.createElement('option');
-      opt.value = item.path;
-      opt.textContent = item.label;
-      el.paneBWorkspaceSelect.appendChild(opt);
-    }
-    if (prev && flat.some((f) => f.path === prev)) {
-      el.paneBWorkspaceSelect.value = prev;
-    } else if (state.splitOpen) {
-      const other = flat.find((f) => f.path !== state.activeWorkspace) || flat[0];
-      state.paneB.workspace = other ? other.path : null;
-      if (state.paneB.workspace) el.paneBWorkspaceSelect.value = state.paneB.workspace;
+  function ensureOpenTab(workspacePath) {
+    if (!workspacePath) return;
+    if (!state.openTabs.includes(workspacePath)) {
+      state.openTabs.push(workspacePath);
+      saveOpenTabs(state.openTabs);
     }
   }
 
-  function syncPaneBModeDefaults() {
-    if (!el.paneBModeSelect || !el.paneBAgentSelect || !el.paneBEffortSelect) return;
-    const m = el.paneBModeSelect.value;
-    el.paneBAgentSelect.value = state.phaseAgents[m] || DEFAULT_PHASE_AGENTS[m] || 'gemini';
-    el.paneBEffortSelect.value = state.phaseEfforts[m] || DEFAULT_PHASE_EFFORTS[m] || 'medium';
-  }
-
-  function setPaneBRunningUI(isRunning, customStartMs = null) {
-    if (!el.btnPaneBSend || !el.btnPaneBStop) return;
-    el.btnPaneBSend.disabled = isRunning;
-    el.btnPaneBStop.classList.toggle('hidden', !isRunning);
-    clearInterval(state.paneB.timerId);
-    if (isRunning) {
-      state.paneB.startMs = customStartMs || Date.now();
-      state.paneB.timerId = setInterval(() => {
-        const label = formatElapsedSeconds(Date.now() - state.paneB.startMs);
-        el.paneBMessages.querySelectorAll('[data-live-timer]').forEach((node) => {
-          node.textContent = label;
-        });
-      }, 1000);
-    } else {
-      state.paneB.startMs = 0;
+  function closeOpenTab(workspacePath) {
+    const idx = state.openTabs.indexOf(workspacePath);
+    if (idx === -1) return;
+    state.openTabs.splice(idx, 1);
+    saveOpenTabs(state.openTabs);
+    renderSessionTabs();
+    if (state.gridOpen) renderMissionGrid();
+    if (state.activeWorkspace === workspacePath && state.openTabs.length > 0) {
+      const next = state.openTabs[Math.min(idx, state.openTabs.length - 1)];
+      selectWorkspace(next);
     }
   }
 
-  function detachPaneBViewer() {
-    if (state.paneB.abortController) {
-      state.paneB.abortController.abort();
-      state.paneB.abortController = null;
-    }
-    state.paneB.runId = null;
-    setPaneBRunningUI(false);
+  function getLatestRunForWorkspace(workspacePath) {
+    return (state.allRunsList || []).find((r) => r.workspace === workspacePath) || null;
   }
 
-  function renderPaneBChat() {
-    if (!el.paneBMessages) return;
-    el.paneBMessages.innerHTML = '';
-    if (!state.paneB.workspace) {
-      el.paneBMessages.innerHTML = '<div class="empty-hint">Selecciona otro proyecto o worktree arriba para trabajar en paralelo.</div>';
-      return;
-    }
-    const history = loadChatHistory(state.paneB.workspace);
-    if (!history.length) {
-      el.paneBMessages.innerHTML = '<div class="empty-hint">Panel 2 listo. Lanza una fase en paralelo para este workspace.</div>';
-      return;
-    }
-    for (const msg of history) {
-      el.paneBMessages.appendChild(renderChatMessageNode(msg));
-    }
-    el.paneBMessages.scrollTop = el.paneBMessages.scrollHeight;
-  }
-
-  async function reattachPaneBRunIfAny(workspacePath) {
-    if (!workspacePath || !state.splitOpen) return;
+  function getWorkspaceVitalState(workspacePath) {
     const activeRun = state.activeRunsByWorkspace.get(workspacePath);
-    if (!activeRun || activeRun.status !== 'running') return;
-    if (state.paneB.runId === activeRun.runId) return;
+    if (activeRun) {
+      return { status: 'working', label: `Trabajando · ${activeRun.mode}`, run: activeRun };
+    }
+    const latest = getLatestRunForWorkspace(workspacePath);
+    if (latest && latest.status === 'failed') {
+      return { status: 'failed', label: `Error · ${latest.mode}`, run: latest };
+    }
+    if (state.unseenDoneWorkspaces.has(workspacePath) || (latest && latest.status === 'completed' && workspacePath !== state.activeWorkspace)) {
+      return { status: 'done', label: latest ? `Listo · ${latest.mode}` : 'Listo', run: latest };
+    }
+    return { status: 'idle', label: 'Inactivo', run: latest };
+  }
 
-    const history = loadChatHistory(workspacePath);
-    let assistantMsg = history.find((m) => m.role === 'assistant' && m.runId === activeRun.runId);
-    if (!assistantMsg) {
-      assistantMsg = {
-        role: 'assistant',
-        runId: activeRun.runId,
-        mode: activeRun.mode,
-        agent: activeRun.agent,
-        effort: activeRun.effort,
-        content: '',
-        logs: '',
-        streaming: true,
-        timestamp: activeRun.startedAt,
+  function getTabLabelInfo(workspacePath) {
+    const found = findWorkspaceEntry(workspacePath);
+    if (found && found.parent) {
+      return {
+        title: `${found.parent.name} · ${found.workspace.branch || found.workspace.name}`,
+        branch: found.workspace.branch || found.workspace.name,
+        isWorktree: true,
       };
-      history.push(assistantMsg);
-    } else {
-      assistantMsg.streaming = true;
     }
-
-    renderPaneBChat();
-    let nodeRef = el.paneBMessages.lastElementChild;
-    if (!nodeRef) {
-      nodeRef = renderChatMessageNode(assistantMsg);
-      el.paneBMessages.appendChild(nodeRef);
+    if (found && found.workspace) {
+      return {
+        title: found.workspace.name,
+        branch: found.workspace.branch || '',
+        isWorktree: false,
+      };
     }
-
-    const controller = new AbortController();
-    state.paneB.abortController = controller;
-    state.paneB.runId = activeRun.runId;
-    const startedAtMs = new Date(activeRun.startedAt).getTime() || Date.now();
-    setPaneBRunningUI(true, startedAtMs);
-
-    const rerenderLive = () => {
-      if (state.paneB.workspace !== workspacePath) return;
-      const fresh = renderChatMessageNode(assistantMsg);
-      nodeRef.replaceWith(fresh);
-      nodeRef = fresh;
-      el.paneBMessages.scrollTop = el.paneBMessages.scrollHeight;
+    return {
+      title: workspacePath.split(/[\\/]/).pop() || workspacePath,
+      branch: '',
+      isWorktree: false,
     };
+  }
 
-    let detached = false;
-    try {
-      const response = await fetch(`/api/runs/${encodeURIComponent(activeRun.runId)}/stream`, {
-        signal: controller.signal,
+  function renderSessionTabs() {
+    if (!el.sessionTabsList) return;
+    el.sessionTabsList.innerHTML = '';
+
+    const tabs = [...state.openTabs];
+    if (state.activeWorkspace && !tabs.includes(state.activeWorkspace)) {
+      tabs.unshift(state.activeWorkspace);
+    }
+
+    for (const wsPath of tabs) {
+      const info = getTabLabelInfo(wsPath);
+      const vital = getWorkspaceVitalState(wsPath);
+      const tab = document.createElement('div');
+      tab.className = `session-tab ${!state.gridOpen && wsPath === state.activeWorkspace ? 'active' : ''}`;
+      tab.setAttribute('role', 'tab');
+      tab.title = `${info.title}${info.branch ? ` (${info.branch})` : ''} — ${vital.label}\n${wsPath}`;
+      tab.innerHTML = `
+        <span class="status-dot is-${vital.status}"></span>
+        <span class="session-tab-title">${escapeHtml(info.title)}</span>
+        ${tabs.length > 1 ? '<button type="button" class="session-tab-close" title="Cerrar pestaña" aria-label="Cerrar pestaña">&times;</button>' : ''}
+      `;
+      tab.addEventListener('click', (e) => {
+        if (e.target.closest('.session-tab-close')) return;
+        selectWorkspace(wsPath);
       });
-      if (!response.ok) throw new Error(`Error reconectando Panel 2 (${response.status})`);
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buffer.indexOf('\n\n')) !== -1) {
-          const rawEvent = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          let eventType = 'message';
-          let dataLine = '';
-          for (const line of rawEvent.split('\n')) {
-            if (line.startsWith('event:')) eventType = line.slice(6).trim();
-            if (line.startsWith('data:')) dataLine += line.slice(5).trim();
-          }
-          if (!dataLine) continue;
-          const payload = JSON.parse(dataLine);
-          if (eventType === 'snapshot') {
-            assistantMsg.content = payload.assistantText || '';
-            assistantMsg.logs = payload.logsText || '';
-            assistantMsg.streaming = payload.status === 'running';
-            rerenderLive();
-          } else if (eventType === 'chunk') {
-            if (payload.stream === 'assistant') assistantMsg.content += payload.text;
-            else assistantMsg.logs += payload.text;
-            rerenderLive();
-          } else if (eventType === 'done') {
-            assistantMsg.streaming = false;
-            assistantMsg.durationSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
-            rerenderLive();
-          }
-        }
+      const closeBtn = tab.querySelector('.session-tab-close');
+      if (closeBtn) {
+        closeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closeOpenTab(wsPath);
+        });
       }
-    } catch (err) {
-      if (err.name === 'AbortError') detached = true;
-      else {
-        assistantMsg.streaming = false;
-        assistantMsg.logs += `\n[Error] ${err.message}\n`;
-        rerenderLive();
-      }
-    } finally {
-      saveChatHistory(workspacePath, history);
-      if (!detached) {
-        assistantMsg.streaming = false;
-        if (state.paneB.runId === activeRun.runId) {
-          state.paneB.runId = null;
-          state.paneB.abortController = null;
-          setPaneBRunningUI(false);
-        }
-        await refreshRunsStatus();
-      }
+      el.sessionTabsList.appendChild(tab);
     }
   }
 
-  async function selectPaneBWorkspace(targetPath) {
-    detachPaneBViewer();
-    state.paneB.workspace = targetPath || null;
-    if (el.paneBWorkspaceSelect && targetPath) {
-      el.paneBWorkspaceSelect.value = targetPath;
-    }
-    renderPaneBChat();
-    if (targetPath) {
-      await refreshRunsStatus();
-      reattachPaneBRunIfAny(targetPath);
-    }
-  }
-
-  function setSplitViewOpen(open, preferredWorkspace = null) {
-    state.splitOpen = Boolean(open);
-    el.workspacePanes.classList.toggle('is-split', state.splitOpen);
-    el.paneSecondary.classList.toggle('hidden', !state.splitOpen);
-    el.splitterPaneSplit.classList.toggle('hidden', !state.splitOpen);
-    if (el.btnToggleSplit) el.btnToggleSplit.classList.toggle('is-active', state.splitOpen);
-
-    if (state.splitOpen) {
-      populatePaneBWorkspaceSelect();
-      syncPaneBModeDefaults();
-      const target = preferredWorkspace || state.paneB.workspace || el.paneBWorkspaceSelect.value;
-      selectPaneBWorkspace(target);
-    } else {
-      detachPaneBViewer();
+  function setMissionGridOpen(open) {
+    state.gridOpen = Boolean(open);
+    el.missionGridView.classList.toggle('hidden', !state.gridOpen);
+    el.activeSessionView.classList.toggle('hidden', state.gridOpen);
+    if (el.btnToggleGrid) el.btnToggleGrid.classList.toggle('is-active', state.gridOpen);
+    if (el.btnTabBarGrid) el.btnTabBarGrid.classList.toggle('is-active', state.gridOpen);
+    renderSessionTabs();
+    if (state.gridOpen) {
+      refreshRunsStatus().then(() => renderMissionGrid());
     }
   }
 
-  function openWorkspaceInPaneB(workspacePath) {
-    setSplitViewOpen(true, workspacePath);
-    const entry = findWorkspaceEntry(workspacePath);
-    const label = entry ? (entry.parent ? `${entry.parent.name} · ${entry.workspace.branch || entry.workspace.name}` : entry.workspace.name) : workspacePath;
-    showToast(`Panel 2: ${label}`);
-  }
-
-  async function runPaneBPhase() {
-    const wsPath = state.paneB.workspace;
-    if (!wsPath) {
-      showToast('Selecciona un workspace en Panel 2 primero.');
-      return;
+  function renderMissionGrid() {
+    if (!el.missionGridCards) return;
+    const candidateSet = new Set(state.openTabs);
+    if (state.activeWorkspace) candidateSet.add(state.activeWorkspace);
+    for (const r of state.allRunsList || []) {
+      if (r && r.workspace) candidateSet.add(r.workspace);
     }
-    const mode = el.paneBModeSelect.value;
-    const agent = el.paneBAgentSelect.value;
-    const effort = el.paneBEffortSelect.value;
-    const buildAll = Boolean(el.paneBBuildAll && el.paneBBuildAll.checked);
-    const prompt = el.paneBPromptInput.value.trim();
 
-    if (mode === 'discover' && !prompt) {
-      showToast('Describe la idea en Panel 2 para ejecutar Discover.');
-      el.paneBPromptInput.focus();
+    const items = Array.from(candidateSet).map((wsPath) => ({
+      path: wsPath,
+      info: getTabLabelInfo(wsPath),
+      vital: getWorkspaceVitalState(wsPath),
+    }));
+
+    const orderWeight = { working: 0, failed: 1, done: 2, idle: 3 };
+    items.sort((a, b) => (orderWeight[a.vital.status] ?? 9) - (orderWeight[b.vital.status] ?? 9));
+
+    const visible = items.filter((item) => {
+      if (state.gridFilter === 'all') return true;
+      if (state.gridFilter === 'done') return item.vital.status === 'done' || item.vital.status === 'failed';
+      return item.vital.status === state.gridFilter;
+    });
+
+    el.missionGridCards.innerHTML = '';
+    if (!visible.length) {
+      el.missionGridCards.innerHTML = '<div class="empty-hint">No hay sesiones en este estado. Selecciona proyectos en la barra lateral para abrir pestañas.</div>';
       return;
     }
 
-    const history = loadChatHistory(wsPath);
-    const startedAtMs = Date.now();
-    const userMsg = { role: 'user', mode, agent, effort, content: prompt, attachments: [], timestamp: new Date().toISOString() };
-    const assistantMsg = { role: 'assistant', mode, agent, effort, content: '', logs: '', streaming: true, timestamp: new Date().toISOString() };
-    history.push(userMsg, assistantMsg);
-    saveChatHistory(wsPath, history);
-    el.paneBPromptInput.value = '';
+    for (const item of visible) {
+      const { path: wsPath, info, vital } = item;
+      const run = vital.run;
+      const agentMeta = run && AGENT_META[run.agent] ? AGENT_META[run.agent] : null;
+      const history = loadChatHistory(wsPath);
+      const lastMsg = history.length ? history[history.length - 1] : null;
+      const preview =
+        (run && run.previewTail) ||
+        (lastMsg && (lastMsg.content || lastMsg.logs) ? String(lastMsg.content || lastMsg.logs).trim().slice(-280) : '') ||
+        'Sin actividad reciente en esta sesión.';
 
-    renderPaneBChat();
-    let nodeRef = el.paneBMessages.lastElementChild;
-    const controller = new AbortController();
-    state.paneB.abortController = controller;
-    setPaneBRunningUI(true, startedAtMs);
+      const card = document.createElement('article');
+      card.className = `mg-card is-${vital.status}`;
+      card.innerHTML = `
+        <div class="mg-card-top">
+          <div class="mg-card-title-wrap">
+            <div class="mg-card-title">${escapeHtml(info.title)}</div>
+            <div class="mg-card-branch">${escapeHtml(info.branch || wsPath)}</div>
+          </div>
+          <span class="mg-status-pill is-${vital.status}">
+            <span class="status-dot is-${vital.status}"></span>
+            <span>${escapeHtml(vital.label)}</span>
+          </span>
+        </div>
+        <div class="mg-card-meta">
+          ${info.isWorktree ? '<span class="badge worktree">worktree</span>' : '<span class="badge">proyecto</span>'}
+          ${agentMeta ? `<span class="badge">${escapeHtml(agentMeta.short)}</span>` : ''}
+          ${run && run.effort ? `<span class="badge">${escapeHtml(EFFORT_LABELS[run.effort] || run.effort)}</span>` : ''}
+        </div>
+        <pre class="mg-card-preview">${escapeHtml(preview)}</pre>
+        <div class="mg-card-footer">
+          <span class="mg-card-branch" title="${escapeHtml(wsPath)}">${escapeHtml(wsPath)}</span>
+          <div class="mg-card-actions">
+            ${vital.status === 'working' && run ? '<button type="button" class="btn btn-danger btn-xs" data-mg-stop>Detener</button>' : ''}
+            <button type="button" class="btn btn-secondary btn-xs" data-mg-open>Abrir</button>
+          </div>
+        </div>
+      `;
 
-    const rerenderLive = () => {
-      if (state.paneB.workspace !== wsPath) return;
-      const fresh = renderChatMessageNode(assistantMsg);
-      nodeRef.replaceWith(fresh);
-      nodeRef = fresh;
-      el.paneBMessages.scrollTop = el.paneBMessages.scrollHeight;
-    };
-
-    let detached = false;
-    try {
-      const response = await fetch('/api/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({ workspace: wsPath, mode, prompt, attachments: [], buildAll, effort, agent }),
+      card.addEventListener('click', (e) => {
+        if (e.target.closest('[data-mg-stop]')) return;
+        selectWorkspace(wsPath);
       });
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || `Error HTTP ${response.status}`);
+
+      const stopBtn = card.querySelector('[data-mg-stop]');
+      if (stopBtn && run) {
+        stopBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          stopBtn.disabled = true;
+          await fetch('/api/run/stop', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ runId: run.runId }),
+          }).catch(() => {});
+          showToast(`Deteniendo ${info.title}…`);
+          setTimeout(() => refreshRunsStatus(), 400);
+        });
       }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buffer.indexOf('\n\n')) !== -1) {
-          const rawEvent = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
-          let eventType = 'message';
-          let dataLine = '';
-          for (const line of rawEvent.split('\n')) {
-            if (line.startsWith('event:')) eventType = line.slice(6).trim();
-            if (line.startsWith('data:')) dataLine += line.slice(5).trim();
-          }
-          if (!dataLine) continue;
-          const payload = JSON.parse(dataLine);
-          if (eventType === 'start') {
-            state.paneB.runId = payload.runId;
-            assistantMsg.runId = payload.runId;
-            assistantMsg.logs += `$ ${payload.command}\n`;
-            saveChatHistory(wsPath, history);
-            refreshRunsStatus();
-            rerenderLive();
-          } else if (eventType === 'chunk') {
-            if (payload.stream === 'assistant') assistantMsg.content += payload.text;
-            else assistantMsg.logs += payload.text;
-            rerenderLive();
-          } else if (eventType === 'error') {
-            assistantMsg.logs += `\n[Error] ${payload.message}\n`;
-            rerenderLive();
-          } else if (eventType === 'done') {
-            assistantMsg.streaming = false;
-            assistantMsg.durationSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
-            if (payload.code === 0 && !assistantMsg.content.trim()) {
-              assistantMsg.content = 'Ejecución completada correctamente.';
-            }
-            rerenderLive();
-          }
-        }
-      }
-    } catch (err) {
-      if (err.name === 'AbortError') detached = true;
-      else {
-        assistantMsg.streaming = false;
-        assistantMsg.logs += `\n[Error] ${err.message}\n`;
-        assistantMsg.content = assistantMsg.content || `Error: ${err.message}`;
-        rerenderLive();
-      }
-    } finally {
-      saveChatHistory(wsPath, history);
-      if (!detached) {
-        assistantMsg.streaming = false;
-        if (state.paneB.workspace === wsPath) {
-          state.paneB.runId = null;
-          state.paneB.abortController = null;
-          setPaneBRunningUI(false);
-        }
-        await refreshRunsStatus();
-        if (wsPath === state.activeWorkspace) {
-          refreshArtifacts();
-        }
-      }
+
+      el.missionGridCards.appendChild(card);
     }
   }
 
-  if (el.btnToggleSplit) {
-    el.btnToggleSplit.addEventListener('click', () => setSplitViewOpen(!state.splitOpen));
+  if (el.btnToggleGrid) {
+    el.btnToggleGrid.addEventListener('click', () => setMissionGridOpen(!state.gridOpen));
   }
-  if (el.btnPaneBClose) {
-    el.btnPaneBClose.addEventListener('click', () => setSplitViewOpen(false));
+  if (el.btnTabBarGrid) {
+    el.btnTabBarGrid.addEventListener('click', () => setMissionGridOpen(!state.gridOpen));
   }
-  if (el.btnPaneBFocus) {
-    el.btnPaneBFocus.addEventListener('click', () => {
-      if (state.paneB.workspace) selectWorkspace(state.paneB.workspace);
-    });
-  }
-  if (el.btnPaneBClear) {
-    el.btnPaneBClear.addEventListener('click', () => {
-      if (!state.paneB.workspace) return;
-      localStorage.removeItem(chatStorageKey(state.paneB.workspace));
-      renderPaneBChat();
-      showToast('Historial del Panel 2 limpiado.');
-    });
-  }
-  if (el.paneBWorkspaceSelect) {
-    el.paneBWorkspaceSelect.addEventListener('change', () => selectPaneBWorkspace(el.paneBWorkspaceSelect.value));
-  }
-  if (el.paneBModeSelect) {
-    el.paneBModeSelect.addEventListener('change', syncPaneBModeDefaults);
-  }
-  if (el.btnPaneBSend) {
-    el.btnPaneBSend.addEventListener('click', runPaneBPhase);
-  }
-  if (el.btnPaneBStop) {
-    el.btnPaneBStop.addEventListener('click', async () => {
-      if (!state.paneB.runId) return;
-      await fetch('/api/run/stop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runId: state.paneB.runId }),
-      }).catch(() => {});
-      showToast('Deteniendo ejecución en Panel 2…');
-    });
-  }
-  if (el.paneBPromptInput) {
-    el.paneBPromptInput.addEventListener('keydown', (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-        e.preventDefault();
-        if (!el.btnPaneBSend.disabled) runPaneBPhase();
-      }
-    });
-  }
-
-  // Draggable splitter between Pane 1 and Pane 2
-  if (el.splitterPaneSplit) {
-    el.splitterPaneSplit.addEventListener('dblclick', () => {
-      el.workspacePanes.style.setProperty('--pane-split-pct', '50%');
-    });
-    el.splitterPaneSplit.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      el.splitterPaneSplit.setPointerCapture(e.pointerId);
-      el.splitterPaneSplit.classList.add('is-dragging');
-      document.body.classList.add('is-resizing');
-      const rect = el.workspacePanes.getBoundingClientRect();
-      const onMove = (ev) => {
-        const pct = Math.min(74, Math.max(26, ((ev.clientX - rect.left) / rect.width) * 100));
-        el.workspacePanes.style.setProperty('--pane-split-pct', `${pct.toFixed(1)}%`);
-      };
-      const onUp = () => {
-        el.splitterPaneSplit.classList.remove('is-dragging');
-        document.body.classList.remove('is-resizing');
-        el.splitterPaneSplit.removeEventListener('pointermove', onMove);
-        el.splitterPaneSplit.removeEventListener('pointerup', onUp);
-        el.splitterPaneSplit.removeEventListener('pointercancel', onUp);
-      };
-      el.splitterPaneSplit.addEventListener('pointermove', onMove);
-      el.splitterPaneSplit.addEventListener('pointerup', onUp);
-      el.splitterPaneSplit.addEventListener('pointercancel', onUp);
+  if (el.missionGridFilters) {
+    el.missionGridFilters.addEventListener('click', (e) => {
+      const btn = e.target.closest('.mg-filter-btn');
+      if (!btn) return;
+      state.gridFilter = btn.dataset.mgFilter || 'all';
+      el.missionGridFilters.querySelectorAll('.mg-filter-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      renderMissionGrid();
     });
   }
 
@@ -3045,6 +2838,15 @@
       return;
     }
 
+    if (e.key.toLowerCase() === 'g') {
+      const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
+      if (!openModal) {
+        e.preventDefault();
+        setMissionGridOpen(!state.gridOpen);
+      }
+      return;
+    }
+
     if (e.key === 'Enter' && document.activeElement !== el.promptInput) {
       const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
       if (!openModal && !el.btnSend.disabled) {
@@ -3126,7 +2928,18 @@
     }
   });
 
-  el.btnRefreshArtifacts.addEventListener('click', refreshArtifacts);
+  el.btnRefreshArtifacts.addEventListener('click', async () => {
+    if (el.btnRefreshArtifacts.classList.contains('is-spinning')) return;
+    el.btnRefreshArtifacts.classList.add('is-spinning');
+    try {
+      await refreshWorkspaces({ keepActiveChat: true, forceArtifacts: true });
+      showToast(state.activeWorkspace ? 'Artefactos, Git y proyectos actualizados.' : 'Lista de proyectos actualizada.');
+    } catch (err) {
+      showToast(err.message || 'No se pudo refrescar.');
+    } finally {
+      setTimeout(() => el.btnRefreshArtifacts.classList.remove('is-spinning'), 350);
+    }
+  });
 
   el.intentEditor.addEventListener('input', () => {
     state.dirty.intent = true;

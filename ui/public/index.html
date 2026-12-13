@@ -360,15 +360,17 @@
 
           <button
             class="btn btn-ghost btn-sm btn-icon-label"
-            id="btnToggleSplit"
-            title="Activar/desactivar vista dividida (2 proyectos o worktrees en paralelo)"
-            aria-label="Alternar vista dividida"
+            id="btnToggleGrid"
+            title="Vista Grid / Mission Control de todas las sesiones activas (Ctrl+G)"
+            aria-label="Alternar vista Grid"
           >
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.35"/>
-              <path d="M8 2.5V13.5" stroke="currentColor" stroke-width="1.35"/>
+              <rect x="1.8" y="1.8" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.35"/>
+              <rect x="9" y="1.8" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.35"/>
+              <rect x="1.8" y="9" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.35"/>
+              <rect x="9" y="9" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.35"/>
             </svg>
-            <span>Split</span>
+            <span>Grid</span>
           </button>
 
           <button class="btn btn-ghost btn-sm btn-icon-label" id="btnClearChat" title="Limpiar historial de este proyecto">
@@ -389,6 +391,25 @@
           </button>
         </div>
       </header>
+
+      <!-- Herdr-Style Open Session Tabs Bar -->
+      <div class="session-tabs-bar" id="sessionTabsBar" role="tablist" aria-label="Sesiones abiertas">
+        <div class="session-tabs-list" id="sessionTabsList"></div>
+        <button
+          type="button"
+          class="session-tab-grid-btn"
+          id="btnTabBarGrid"
+          title="Ver todas las sesiones en cuadrícula (Ctrl+G)"
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.8" y="1.8" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+            <rect x="9" y="1.8" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+            <rect x="1.8" y="9" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+            <rect x="9" y="9" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+          </svg>
+          <span>Mission Control</span>
+        </button>
+      </div>
 
       <!-- Visual 7-Phase Interactive Pipeline Stepper -->
       <div class="pipeline-bar glass" id="pipelineBar">
@@ -488,11 +509,27 @@
         </div>
       </div>
 
-      <!-- Multi-Pane Workspace Area (Single or Split View 2x1) -->
-      <div class="workspace-panes" id="workspacePanes">
-        <div class="studio-pane pane-primary" id="panePrimary">
-          <!-- Chat Stream -->
-          <section class="chat-messages" id="chatMessages" aria-live="polite">
+      <!-- Herdr-Style Mission Control Grid View (Toggle via Grid / Ctrl+G) -->
+      <section class="mission-grid-view hidden" id="missionGridView" aria-label="Mission Control Grid">
+        <div class="mission-grid-header">
+          <div>
+            <h2>Mission Control</h2>
+            <p class="mission-grid-sub">Supervisa todas tus sesiones abiertas y agentes en segundo plano al estilo Herdr.</p>
+          </div>
+          <div class="mission-grid-filters" id="missionGridFilters" role="group" aria-label="Filtrar sesiones por estado">
+            <button type="button" class="mg-filter-btn active" data-mg-filter="all">Todos</button>
+            <button type="button" class="mg-filter-btn" data-mg-filter="working"><span class="status-dot is-working"></span>Trabajando</button>
+            <button type="button" class="mg-filter-btn" data-mg-filter="done"><span class="status-dot is-done"></span>Listos</button>
+            <button type="button" class="mg-filter-btn" data-mg-filter="idle"><span class="status-dot is-idle"></span>Inactivos</button>
+          </div>
+        </div>
+        <div class="mission-grid-cards" id="missionGridCards"></div>
+      </section>
+
+      <!-- Active Session Studio View -->
+      <div class="active-session-view" id="activeSessionView">
+        <!-- Chat Stream -->
+        <section class="chat-messages" id="chatMessages" aria-live="polite">
         <div class="welcome-card" id="welcomeCard">
           <div class="welcome-hero">
             <div class="welcome-logo-cluster">
@@ -669,77 +706,6 @@
           </div>
         </div>
       </footer>
-        </div>
-
-        <!-- Draggable Splitter between Pane A and Pane B -->
-        <div
-          class="pane-splitter hidden"
-          id="splitterPaneSplit"
-          role="separator"
-          aria-orientation="vertical"
-          title="Arrastra para ajustar proporción entre Panel 1 y Panel 2 (doble clic 50/50)"
-        ></div>
-
-        <!-- Secondary Split Pane (Pane B — independent workspace/worktree session) -->
-        <div class="studio-pane pane-secondary hidden" id="paneSecondary" aria-label="Segundo panel de sesión">
-          <div class="pane-b-header">
-            <div class="pane-b-top-row">
-              <span class="pane-tag">Panel 2</span>
-              <select id="paneBWorkspaceSelect" class="pane-b-select pane-b-ws-select" aria-label="Proyecto o worktree del Panel 2"></select>
-              <button type="button" class="icon-btn" id="btnPaneBFocus" title="Inspeccionar este proyecto en el Panel 1 / Artefactos">
-                <svg width="14" height="14" aria-hidden="true"><use href="#icon-eye"></use></svg>
-              </button>
-              <button type="button" class="icon-btn" id="btnPaneBClear" title="Limpiar chat de este workspace">
-                <svg width="14" height="14" aria-hidden="true"><use href="#icon-trash"></use></svg>
-              </button>
-              <button type="button" class="icon-btn" id="btnPaneBClose" title="Cerrar Panel 2">
-                <svg width="14" height="14" aria-hidden="true"><use href="#icon-close"></use></svg>
-              </button>
-            </div>
-            <div class="pane-b-controls-row">
-              <select id="paneBModeSelect" class="pane-b-select" aria-label="Fase del Panel 2">
-                <option value="discover">1 · Discover</option>
-                <option value="spec">2 · Spec</option>
-                <option value="plan">3 · Plan</option>
-                <option value="test-gen">4 · Tests</option>
-                <option value="build" selected>5 · Build</option>
-                <option value="qa">6 · QA</option>
-                <option value="audit">7 · Audit</option>
-              </select>
-              <select id="paneBAgentSelect" class="pane-b-select" aria-label="Motor del Panel 2">
-                <option value="gemini">Gemini Pro</option>
-                <option value="sonnet">Sonnet</option>
-                <option value="opus">Opus</option>
-              </select>
-              <select id="paneBEffortSelect" class="pane-b-select" aria-label="Esfuerzo del Panel 2">
-                <option value="low">Bajo</option>
-                <option value="medium" selected>Medio</option>
-                <option value="high">Alto</option>
-                <option value="max">Máx</option>
-              </select>
-              <label class="pane-b-all-toggle" title="Ejecutar todas las tareas pendientes en Build">
-                <input type="checkbox" id="paneBBuildAll" />
-                <span>--all</span>
-              </label>
-            </div>
-          </div>
-
-          <section class="chat-messages pane-b-messages" id="paneBMessages" aria-live="polite">
-            <div class="empty-hint">Selecciona otro proyecto o worktree arriba para trabajar en paralelo.</div>
-          </section>
-
-          <footer class="pane-b-composer">
-            <textarea
-              id="paneBPromptInput"
-              rows="2"
-              placeholder="Instrucción para Panel 2 (Ctrl+Enter para ejecutar)…"
-            ></textarea>
-            <div class="pane-b-composer-actions">
-              <button type="button" class="btn btn-danger btn-xs hidden" id="btnPaneBStop">Detener</button>
-              <button type="button" class="btn btn-prominent btn-xs" id="btnPaneBSend">Ejecutar</button>
-            </div>
-          </footer>
-        </div>
       </div>
     </main>
 
@@ -757,14 +723,32 @@
     <aside class="inspector" id="inspector" aria-label="Inspector de artefactos">
       <div class="inspector-header">
         <div class="tabs" role="tablist" aria-label="Artefactos del proyecto">
-          <button class="tab" data-tab="intent" title="docs/factory/intent.md (Cmd+1)">intent</button>
-          <button class="tab active" data-tab="spec" title="docs/factory/spec.md (Cmd+2)">spec</button>
-          <button class="tab" data-tab="plan" title="docs/factory/plan.md (Cmd+3)">plan</button>
-          <button class="tab" data-tab="qa" title="docs/factory/qa-report.md (Cmd+4)">qa</button>
-          <button class="tab" data-tab="diff" title="Git Status &amp; Diff (Cmd+5)">diff</button>
-          <button class="tab" data-tab="attachments" title="Archivos adjuntos (Cmd+6)">adjuntos</button>
+          <button class="tab" data-tab="intent" title="Intent · docs/factory/intent.md (Ctrl+1)">
+            <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-phase-discover"></use></svg>
+            <span class="tab-label">intent</span>
+          </button>
+          <button class="tab active" data-tab="spec" title="Spec · docs/factory/spec.md (Ctrl+2)">
+            <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-phase-spec"></use></svg>
+            <span class="tab-label">spec</span>
+          </button>
+          <button class="tab" data-tab="plan" title="Plan · docs/factory/plan.md (Ctrl+3)">
+            <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-phase-plan"></use></svg>
+            <span class="tab-label">plan</span>
+          </button>
+          <button class="tab" data-tab="qa" title="QA · docs/factory/qa-report.md (Ctrl+4)">
+            <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-phase-qa"></use></svg>
+            <span class="tab-label">qa</span>
+          </button>
+          <button class="tab" data-tab="diff" title="Git Status &amp; Diff (Ctrl+5)">
+            <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-git-branch"></use></svg>
+            <span class="tab-label">diff</span>
+          </button>
+          <button class="tab" data-tab="attachments" title="Archivos adjuntos (Ctrl+6)">
+            <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-paperclip"></use></svg>
+            <span class="tab-label">adjuntos</span>
+          </button>
         </div>
-        <button class="icon-btn" id="btnRefreshArtifacts" title="Refrescar artefactos y estado Git" aria-label="Refrescar artefactos">
+        <button class="icon-btn" id="btnRefreshArtifacts" title="Refrescar artefactos, proyectos y estado Git" aria-label="Refrescar artefactos">
           <svg width="15" height="15" aria-hidden="true"><use href="#icon-refresh"></use></svg>
         </button>
       </div>
