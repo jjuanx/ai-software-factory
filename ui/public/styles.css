@@ -2089,6 +2089,7 @@ kbd {
 }
 
 .tab .tab-icon {
+  display: none;
   flex-shrink: 0;
   opacity: 0.85;
 }
@@ -2119,8 +2120,15 @@ kbd {
 
 .tabs {
   display: flex;
-  gap: 3px;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab {
@@ -2128,13 +2136,14 @@ kbd {
   border: 1px solid transparent;
   color: var(--text-secondary);
   min-height: 28px;
-  padding: 4px 9px;
+  padding: 4px 8px;
   border-radius: 7px;
   cursor: pointer;
   font-family: var(--font-mono);
   font-size: 0.73rem;
   font-weight: 560;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: all var(--dur-fast) ease;
 }
 
@@ -2198,6 +2207,17 @@ kbd {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 14px 16px;
+}
+
+.artifact-template-notice {
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-surface-3);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  line-height: 1.45;
 }
 
 .code-editor {

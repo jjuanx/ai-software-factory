@@ -443,6 +443,7 @@
 
       const ulMatch = esc.match(/^\s*[-*]\s+(.*)$/);
       if (ulMatch) {
+        if (!ulMatch[1].trim()) continue;
         if (listType !== 'ul') {
           closeList();
           html.push('<ul>');
@@ -454,6 +455,7 @@
 
       const olMatch = esc.match(/^\s*\d+\.\s+(.*)$/);
       if (olMatch) {
+        if (!olMatch[1].trim()) continue;
         if (listType !== 'ol') {
           closeList();
           html.push('<ol>');
@@ -1029,8 +1031,26 @@
       });
     }
 
+    const saveBtnMap = {
+      intent: el.btnSaveIntent,
+      spec: el.btnSaveSpec,
+      qa: el.btnSaveQa,
+    };
+    const saveBtn = saveBtnMap[key];
+    if (saveBtn) {
+      saveBtn.classList.toggle('hidden', view !== 'edit' && !state.dirty[key]);
+    }
+
     if (view === 'preview') {
-      previewEl.innerHTML = renderMarkdown(editorEl.value);
+      const raw = editorEl.value;
+      const isIntentTemplate = key === 'intent' && raw.trim() && !isRealContent(raw, '<!-- Describe el problema actual');
+      const isSpecTemplate = key === 'spec' && raw.trim() && !isRealContent(raw, '<!-- Flujo de datos');
+      const noticeHtml = isIntentTemplate
+        ? '<div class="artifact-template-notice">Plantilla inicial sin rellenar. Ejecuta <strong>Discover</strong> o <strong>Spec</strong> para generarla, o pulsa <strong>Editar</strong> para escribirla manualmente.</div>'
+        : isSpecTemplate
+          ? '<div class="artifact-template-notice">Plantilla inicial sin rellenar. Ejecuta <strong>Spec</strong> para generarla, o pulsa <strong>Editar</strong> para escribirla manualmente.</div>'
+          : '';
+      previewEl.innerHTML = `${noticeHtml}${renderMarkdown(raw)}`;
     }
   }
 
