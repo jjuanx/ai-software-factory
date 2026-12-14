@@ -8,7 +8,18 @@ const { spawnSync } = require('child_process');
 
 const cliPath = path.join(__dirname, 'factory-cli.js');
 const cliArgs = process.argv.slice(2);
-const phaseLabel = cliArgs.find((a) => !a.startsWith('-')) || 'factory';
+let phaseLabel = 'factory';
+for (let i = 0; i < cliArgs.length; i += 1) {
+  const a = cliArgs[i];
+  if (a === '--effort' || a === '--agent' || a === '--max-rounds') {
+    i += 1;
+    continue;
+  }
+  if (!a.startsWith('-')) {
+    phaseLabel = a;
+    break;
+  }
+}
 
 console.log(`\n=== AI Software Factory · ${phaseLabel} ===`);
 console.log(`Directorio: ${process.cwd()}\n`);
