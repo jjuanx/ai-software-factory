@@ -79,7 +79,8 @@ function getConfiguredAgent(phase, fallback) {
 function getConfiguredEffort(phase) {
   if (EFFORT) return EFFORT;
   const cfg = loadFactoryConfig();
-  return (cfg.phaseEfforts && cfg.phaseEfforts[phase]) || '';
+  const key = phase === 'spec-plan' ? 'spec' : phase === 'build-fix' || phase === 'build-pro' ? 'build' : phase;
+  return (cfg.phaseEfforts && cfg.phaseEfforts[key]) || '';
 }
 
 function appendRunLog(entry) {
@@ -1091,15 +1092,33 @@ async function cmdAudit(args) {
 
   let trackedDiff = '';
   if (hasHead) {
-    trackedDiff = runGitCapture(['diff', 'HEAD']);
+    let diffBase = 'HEAD';
+    for (const candidate of ['origin/main', 'main', 'origin/master', 'master']) {
+      try {
+        const mb = runGitCapture(['merge-base', candidate, 'HEAD']).trim();
+        const headSha = runGitCapture(['rev-parse', 'HEAD']).trim();
+        if (mb && mb !== headSha) {
+          diffBase = mb;
+          console.log(`[Audit] Auditando rama completa desde merge-base ${mb.slice(0, 8)} (${candidate}) + working tree.`);
+          break;
+        }
+      } catch {
+        // Candidate branch not found
+      }
+    }
+    trackedDiff = runGitCapture(['diff', diffBase, '--', '.', ':!docs/factory/', ':!GEMINI.md', ':!CLAUDE.md', ':!.claude/settings.json']);
   } else {
-    trackedDiff = [runGitCapture(['diff', '--cached']), runGitCapture(['diff'])].filter(Boolean).join('\n');
+    trackedDiff = [
+      runGitCapture(['diff', '--cached', '--', '.', ':!docs/factory/', ':!GEMINI.md', ':!CLAUDE.md', ':!.claude/settings.json']),
+      runGitCapture(['diff', '--', '.', ':!docs/factory/', ':!GEMINI.md', ':!CLAUDE.md', ':!.claude/settings.json']),
+    ].filter(Boolean).join('\n');
   }
 
   let untrackedDiff = '';
   const untrackedRaw = runGitCapture(['ls-files', '--others', '--exclude-standard', '-z']);
   if (untrackedRaw) {
     for (const file of untrackedRaw.split('\0').filter(Boolean)) {
+      if (file.startsWith('docs/factory/') || file === 'GEMINI.md' || file === 'CLAUDE.md' || file === '.claude/settings.json') continue;
       try {
         const d = runGitCapture(['diff', '--no-index', '--', '/dev/null', file], true);
         if (d) untrackedDiff += `${d}\n`;
