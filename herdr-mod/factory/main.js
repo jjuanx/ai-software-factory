@@ -111,6 +111,14 @@ function checkSpecStatus(text) {
   return { ready: true, warning: "" };
 }
 
+function fmtTok(n) {
+  const num = Number(n || 0);
+  if (!num) return "";
+  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  return String(num);
+}
+
 function agentBadgeLabel(agent) {
   if (agent === "opus") return "Opus";
   if (agent === "sonnet") return "Sonnet";
@@ -749,7 +757,11 @@ export default class FactoryMod extends View {
                           div()
                             .text_size(11)
                             .text_color(r.exitCode === 0 ? t.working : t.blocked)
-                            .child(`${r.durationSec ?? 0}s · ${r.exitCode === 0 ? "OK" : `ERR ${r.exitCode}`}`)
+                            .child(
+                              `${r.usage?.totalTokens ? `${fmtTok(r.usage.totalTokens)} tok · ` : ""}${r.durationSec ?? 0}s · ${
+                                r.exitCode === 0 ? "OK" : `ERR ${r.exitCode}`
+                              }`
+                            )
                         )
                     )
                   )
