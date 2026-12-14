@@ -99,7 +99,10 @@ function parsePlanProgress(text) {
 
 function checkSpecStatus(text) {
   const trimmed = String(text || "").trim();
-  if (!trimmed || (trimmed.includes("<!-- Flujo de datos") && trimmed.length < 350)) {
+  if (
+    !trimmed ||
+    (trimmed.includes("<!-- Flujo de datos") && trimmed.includes("<!-- Firmas, endpoints") && trimmed.length < 750)
+  ) {
     return { ready: false, warning: "Vacía" };
   }
   if (/^##\s*(Preguntas Cr[ií]ticas Abiertas|Open Questions)/im.test(trimmed)) {

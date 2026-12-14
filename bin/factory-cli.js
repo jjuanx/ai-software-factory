@@ -605,7 +605,10 @@ function validateSpecHandoff(force = false) {
   if (force) return;
   const spec = fs.readFileSync('docs/factory/spec.md', 'utf8');
   const trimmed = spec.trim();
-  if (!trimmed || (trimmed.includes('<!-- Flujo de datos') && trimmed.length < 350)) {
+  if (
+    !trimmed ||
+    (trimmed.includes('<!-- Flujo de datos') && trimmed.includes('<!-- Firmas, endpoints') && trimmed.length < 750)
+  ) {
     console.error('[Handoff bloqueado] docs/factory/spec.md aún tiene la plantilla vacía. Genera la spec antes de gastar tokens en Build (o usa --force).');
     process.exit(1);
   }
