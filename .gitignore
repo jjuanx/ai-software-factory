@@ -1,5 +1,6 @@
 # Estado local del usuario (no compartir rutas personales)
 workspaces.json
+config.json
 
 # Dependencias y logs del servidor UI
 ui/node_modules/

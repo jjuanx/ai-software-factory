@@ -134,8 +134,8 @@
 
 /* Typography & Geometry Tokens */
 :root {
-  --font: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
-  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, Menlo, monospace;
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   --radius-xs: 6px;
   --radius-sm: 9px;
   --radius-md: 13px;
@@ -162,6 +162,14 @@ body {
   font-family: var(--font);
   font-size: 14px;
   line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Windows ClearType-friendly overrides (applied only on Windows via body.is-win) */
+body.is-win {
+  --font: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, Menlo, monospace;
   -webkit-font-smoothing: auto;
   text-rendering: auto;
 }
@@ -184,11 +192,19 @@ body {
   transition: background 0.45s ease;
 }
 
-/* Crisp Surface (avoid heavy backdrop-filter blur that softens ClearType text on Windows) */
+/* Glassmorphism Surface (solid crisp surface on Windows to preserve ClearType text) */
 .glass {
-  background: var(--bg-surface-1);
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
   border: 1px solid var(--border-subtle);
   box-shadow: inset 0 1px 0 var(--border-highlight);
+}
+
+body.is-win .glass {
+  background: var(--bg-surface-1);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 /* Custom Scrollbars */

@@ -1857,9 +1857,16 @@ app.post('/api/run', (req, res) => {
     });
   }
 
-  const effort = normalizeEffortParam(rawEffort);
+  const savedConfig = loadFactoryConfig();
+  const configEffort =
+    savedConfig.phaseEfforts && savedConfig.phaseEfforts[mode] ? savedConfig.phaseEfforts[mode] : '';
+  const effort = normalizeEffortParam(rawEffort || configEffort);
   const validAgents = new Set(['gemini', 'sonnet', 'opus']);
-  const resolvedAgent = validAgents.has(rawAgent) ? rawAgent : DEFAULT_PHASE_AGENT[mode] || 'gemini';
+  const configAgent =
+    savedConfig.phaseAgents && validAgents.has(savedConfig.phaseAgents[mode]) ? savedConfig.phaseAgents[mode] : '';
+  const resolvedAgent = validAgents.has(rawAgent)
+    ? rawAgent
+    : configAgent || DEFAULT_PHASE_AGENT[mode] || 'gemini';
 
   const env = buildSanitizedEnv();
   const attachPaths = Array.isArray(attachments)

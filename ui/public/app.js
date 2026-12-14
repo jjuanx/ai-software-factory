@@ -113,6 +113,8 @@
     gridOpen: false,
     gridFilter: 'all',
     allRunsList: [],
+    lastRunsStructureSig: '',
+    lastGridStructureSig: '',
     unseenDoneWorkspaces: new Set(),
     settingsDraft: null,
     pendingLongPasteText: null,
@@ -777,6 +779,7 @@
             }
             state.worktrees = res.worktrees || [];
             state.workspaces = (res.state && res.state.workspaces) || state.workspaces;
+            removeOpenTabWithoutSwitch(wt.path);
             renderWorktreesModalList();
             renderWorkspaces();
             renderGitBranchUI();
@@ -1373,7 +1376,8 @@
     if (state.gridOpen) renderMissionGrid();
   }
 
-  async function refreshRunsStatus() {
+  async function refreshRunsStatus(options = {}) {
+    const forceRender = Boolean(options && options.forceRender);
     try {
       const data = await apiJson('/api/runs');
       const prevRunning = new Set(state.activeRunsByWorkspace.keys());
@@ -1392,7 +1396,18 @@
         }
       }
       state.activeRunsByWorkspace = nextMap;
-      renderWorkspaces();
+
+      const structureSig = state.allRunsList
+        .map((r) => `${r.runId}:${r.workspace}:${r.status}:${r.mode}`)
+        .join('|');
+      const structureChanged = structureSig !== state.lastRunsStructureSig;
+      state.lastRunsStructureSig = structureSig;
+
+      if (forceRender || structureChanged) {
+        renderWorkspaces();
+      } else if (state.gridOpen) {
+        renderMissionGrid();
+      }
 
       if (nextMap.size > 0 && !state.runsPollTimerId) {
         state.runsPollTimerId = setInterval(() => {
@@ -1405,6 +1420,34 @@
       return state.allRunsList;
     } catch {
       return [];
+    }
+  }
+
+  function handleRunSuccessFollowup(mode, runWorkspace, latestArts) {
+    const nextMode = computeNextAfterSuccess(mode, latestArts);
+    el.modeSelect.value = nextMode;
+    updatePipelineUI();
+
+    if (state.autopilot && state.autopilot.enabled) {
+      const pauses = Array.isArray(state.autopilot.pauseAfter) ? state.autopilot.pauseAfter : [];
+      if (mode === 'audit') {
+        showToast('⚡ Autopilot completado: pipeline finalizado en Audit.', 4000);
+      } else if (pauses.includes(mode)) {
+        showToast(`⚡ Autopilot pausado tras ${MODE_LABELS[mode]} para tu revisión.`, 4200);
+      } else {
+        showToast(`⚡ Autopilot: lanzando ${MODE_LABELS[nextMode]} en 2s…`, 2200);
+        cancelAutopilotCountdown();
+        state.autopilotTimerId = setTimeout(() => {
+          state.autopilotTimerId = null;
+          if (state.activeWorkspace !== runWorkspace || !state.autopilot.enabled) return;
+          runFactoryPhase({
+            fromAutopilot: true,
+            overrideBuildAll: nextMode === 'build' ? Boolean(state.autopilot.buildAll) : false,
+          });
+        }, 1800);
+      }
+    } else {
+      showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
     }
   }
 
@@ -1579,14 +1622,11 @@
           state.abortController = null;
           setRunningUI(false);
         }
-        await refreshRunsStatus();
+        await refreshRunsStatus({ forceRender: true });
         if (state.activeWorkspace === workspacePath) {
           const latestArts = await refreshArtifacts();
           if (completedSuccessfully) {
-            const nextMode = computeNextAfterSuccess(activeRun.mode, latestArts);
-            el.modeSelect.value = nextMode;
-            updatePipelineUI();
-            showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
+            handleRunSuccessFollowup(activeRun.mode, workspacePath, latestArts);
           }
         }
       } else {
@@ -1630,7 +1670,8 @@
     state.workspaces = data.workspaces || [];
     state.basePaths = data.basePaths || [];
     if (state.activeWorkspace) ensureOpenTab(state.activeWorkspace);
-    await refreshRunsStatus();
+    await refreshRunsStatus({ forceRender: true });
+    pruneStaleOpenTabs();
     renderBasePathsDatalist();
     updateHeaderWorkspace();
     if (!options.keepActiveChat) {
@@ -1662,13 +1703,18 @@
       state.pendingAttachments = [];
       state.dirty = { intent: false, spec: false, plan: false, qa: false };
       renderPendingAttachments();
-      await refreshRunsStatus();
+      await refreshRunsStatus({ forceRender: true });
       updateHeaderWorkspace();
       renderChatForWorkspace();
       await refreshArtifacts();
       reattachWorkspaceRunIfAny(state.activeWorkspace);
       el.sidebar.classList.remove('open');
     } catch (err) {
+      if (/no existe|no es un directorio/i.test(String(err.message || ''))) {
+        removeOpenTabWithoutSwitch(targetPath);
+        renderSessionTabs();
+        if (state.gridOpen) renderMissionGrid({ forceRebuild: true });
+      }
       showToast(err.message);
     }
   }
@@ -1965,35 +2011,11 @@
           setRunningUI(false);
         }
         saveChatHistory(runWorkspace, history);
-        await refreshRunsStatus();
+        await refreshRunsStatus({ forceRender: true });
         if (state.activeWorkspace === runWorkspace) {
           const latestArts = await refreshArtifacts();
           if (completedSuccessfully) {
-            const nextMode = computeNextAfterSuccess(mode, latestArts);
-            el.modeSelect.value = nextMode;
-            updatePipelineUI();
-
-            if (state.autopilot && state.autopilot.enabled) {
-              const pauses = Array.isArray(state.autopilot.pauseAfter) ? state.autopilot.pauseAfter : [];
-              if (mode === 'audit') {
-                showToast('⚡ Autopilot completado: pipeline finalizado en Audit.', 4000);
-              } else if (pauses.includes(mode)) {
-                showToast(`⚡ Autopilot pausado tras ${MODE_LABELS[mode]} para tu revisión.`, 4200);
-              } else {
-                showToast(`⚡ Autopilot: lanzando ${MODE_LABELS[nextMode]} en 2s…`, 2200);
-                cancelAutopilotCountdown();
-                state.autopilotTimerId = setTimeout(() => {
-                  state.autopilotTimerId = null;
-                  if (state.activeWorkspace !== runWorkspace || !state.autopilot.enabled) return;
-                  runFactoryPhase({
-                    fromAutopilot: true,
-                    overrideBuildAll: nextMode === 'build' ? Boolean(state.autopilot.buildAll) : false,
-                  });
-                }, 1800);
-              }
-            } else {
-              showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
-            }
+            handleRunSuccessFollowup(mode, runWorkspace, latestArts);
           }
         }
       } else {
@@ -2448,7 +2470,7 @@
   }
 
   /* ========================
-     HERDR-STYLE SESSION TABS & MISSION CONTROL GRID (Ctrl+G)
+     HERDR-STYLE SESSION TABS & MISSION CONTROL GRID (Alt+G)
      ======================== */
   function ensureOpenTab(workspacePath) {
     if (!workspacePath) return;
@@ -2458,13 +2480,46 @@
     }
   }
 
+  function removeOpenTabWithoutSwitch(workspacePath) {
+    if (!workspacePath) return;
+    const idx = state.openTabs.indexOf(workspacePath);
+    if (idx !== -1) {
+      state.openTabs.splice(idx, 1);
+      saveOpenTabs(state.openTabs);
+    }
+    state.unseenDoneWorkspaces.delete(workspacePath);
+  }
+
+  function pruneStaleOpenTabs() {
+    if (!state.workspaces.length || !state.openTabs.length) return;
+    const known = new Set();
+    if (state.activeWorkspace) known.add(state.activeWorkspace);
+    for (const ws of state.workspaces) {
+      known.add(ws.path);
+      if (Array.isArray(ws.worktrees)) {
+        for (const wt of ws.worktrees) known.add(wt.path);
+      }
+    }
+    for (const r of state.allRunsList || []) {
+      if (r && r.workspace && r.status === 'running') known.add(r.workspace);
+    }
+    const nextTabs = state.openTabs.filter((p) => known.has(p));
+    if (nextTabs.length !== state.openTabs.length) {
+      state.openTabs = nextTabs;
+      saveOpenTabs(state.openTabs);
+      renderSessionTabs();
+      if (state.gridOpen) renderMissionGrid({ forceRebuild: true });
+    }
+  }
+
   function closeOpenTab(workspacePath) {
     const idx = state.openTabs.indexOf(workspacePath);
     if (idx === -1) return;
     state.openTabs.splice(idx, 1);
     saveOpenTabs(state.openTabs);
+    state.unseenDoneWorkspaces.delete(workspacePath);
     renderSessionTabs();
-    if (state.gridOpen) renderMissionGrid();
+    if (state.gridOpen) renderMissionGrid({ forceRebuild: true });
     if (state.activeWorkspace === workspacePath && state.openTabs.length > 0) {
       const next = state.openTabs[Math.min(idx, state.openTabs.length - 1)];
       selectWorkspace(next);
@@ -2557,12 +2612,13 @@
     if (el.btnTabBarGrid) el.btnTabBarGrid.classList.toggle('is-active', state.gridOpen);
     renderSessionTabs();
     if (state.gridOpen) {
-      refreshRunsStatus().then(() => renderMissionGrid());
+      refreshRunsStatus().then(() => renderMissionGrid({ forceRebuild: true }));
     }
   }
 
-  function renderMissionGrid() {
+  function renderMissionGrid(options = {}) {
     if (!el.missionGridCards) return;
+    const forceRebuild = Boolean(options && options.forceRebuild);
     const candidateSet = new Set(state.openTabs);
     if (state.activeWorkspace) candidateSet.add(state.activeWorkspace);
     for (const r of state.allRunsList || []) {
@@ -2584,6 +2640,37 @@
       return item.vital.status === state.gridFilter;
     });
 
+    const gridSig = `${state.gridFilter}::${visible
+      .map((i) => `${i.path}|${i.vital.status}|${i.vital.label}|${i.vital.run ? i.vital.run.runId : ''}`)
+      .join('||')}`;
+
+    const computePreview = (wsPath, run) => {
+      const history = loadChatHistory(wsPath);
+      const lastMsg = history.length ? history[history.length - 1] : null;
+      return (
+        (run && run.previewTail) ||
+        (lastMsg && (lastMsg.content || lastMsg.logs) ? String(lastMsg.content || lastMsg.logs).trim().slice(-280) : '') ||
+        'Sin actividad reciente en esta sesión.'
+      );
+    };
+
+    // If card structure/status hasn't changed, update previews in-place to preserve scroll and text selection
+    if (!forceRebuild && gridSig === state.lastGridStructureSig && visible.length > 0) {
+      const existingCards = el.missionGridCards.querySelectorAll('.mg-card');
+      if (existingCards.length === visible.length) {
+        visible.forEach((item, idx) => {
+          const pre = existingCards[idx].querySelector('.mg-card-preview');
+          if (!pre) return;
+          const nextText = computePreview(item.path, item.vital.run);
+          if (pre.textContent !== nextText) {
+            pre.textContent = nextText;
+          }
+        });
+        return;
+      }
+    }
+
+    state.lastGridStructureSig = gridSig;
     el.missionGridCards.innerHTML = '';
     if (!visible.length) {
       el.missionGridCards.innerHTML = '<div class="empty-hint">No hay sesiones en este estado. Selecciona proyectos en la barra lateral para abrir pestañas.</div>';
@@ -2594,15 +2681,11 @@
       const { path: wsPath, info, vital } = item;
       const run = vital.run;
       const agentMeta = run && AGENT_META[run.agent] ? AGENT_META[run.agent] : null;
-      const history = loadChatHistory(wsPath);
-      const lastMsg = history.length ? history[history.length - 1] : null;
-      const preview =
-        (run && run.previewTail) ||
-        (lastMsg && (lastMsg.content || lastMsg.logs) ? String(lastMsg.content || lastMsg.logs).trim().slice(-280) : '') ||
-        'Sin actividad reciente en esta sesión.';
+      const preview = computePreview(wsPath, run);
 
       const card = document.createElement('article');
       card.className = `mg-card is-${vital.status}`;
+      card.dataset.mgPath = wsPath;
       card.innerHTML = `
         <div class="mg-card-top">
           <div class="mg-card-title-wrap">
@@ -2873,7 +2956,7 @@
     }
   });
 
-  // Keyboard Shortcuts (Cmd+1..6, Cmd+Enter, Cmd+S, Esc)
+  // Keyboard Shortcuts (Cmd+1..6, Cmd+Enter, Cmd+S, Alt+G, Esc)
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (!el.modalConfirmProtected.classList.contains('hidden')) return;
@@ -2884,6 +2967,17 @@
       return;
     }
 
+    if (e.altKey && !e.metaKey && !e.ctrlKey && (e.code === 'KeyG' || e.key.toLowerCase() === 'g')) {
+      const tag = document.activeElement && document.activeElement.tagName;
+      const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || (document.activeElement && document.activeElement.isContentEditable);
+      const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
+      if (!isEditable && !openModal) {
+        e.preventDefault();
+        setMissionGridOpen(!state.gridOpen);
+      }
+      return;
+    }
+
     if (!(e.metaKey || e.ctrlKey)) return;
 
     if (e.key >= '1' && e.key <= '6') {
@@ -2891,15 +2985,6 @@
       if (TAB_ORDER[idx]) {
         e.preventDefault();
         activateInspectorTab(TAB_ORDER[idx]);
-      }
-      return;
-    }
-
-    if (e.key.toLowerCase() === 'g') {
-      const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
-      if (!openModal) {
-        e.preventDefault();
-        setMissionGridOpen(!state.gridOpen);
       }
       return;
     }
@@ -2987,10 +3072,20 @@
 
   el.btnRefreshArtifacts.addEventListener('click', async () => {
     if (el.btnRefreshArtifacts.classList.contains('is-spinning')) return;
+    const hasDirty = Object.values(state.dirty).some(Boolean);
+    const forceArtifacts =
+      !hasDirty ||
+      window.confirm('Tienes cambios sin guardar en los artefactos. ¿Sobrescribirlos con la versión en disco?');
     el.btnRefreshArtifacts.classList.add('is-spinning');
     try {
-      await refreshWorkspaces({ keepActiveChat: true, forceArtifacts: true });
-      showToast(state.activeWorkspace ? 'Artefactos, Git y proyectos actualizados.' : 'Lista de proyectos actualizada.');
+      await refreshWorkspaces({ keepActiveChat: true, forceArtifacts });
+      showToast(
+        state.activeWorkspace
+          ? forceArtifacts
+            ? 'Artefactos, Git y proyectos actualizados.'
+            : 'Git y proyectos actualizados (se conservaron tus cambios sin guardar).'
+          : 'Lista de proyectos actualizada.'
+      );
     } catch (err) {
       showToast(err.message || 'No se pudo refrescar.');
     } finally {
@@ -3098,6 +3193,7 @@
       });
       state.activeWorkspace = data.workspace.path;
       state.workspaces = data.state.workspaces || [];
+      ensureOpenTab(state.activeWorkspace);
       renderWorkspaces();
       updateHeaderWorkspace();
       renderChatForWorkspace();
@@ -3120,12 +3216,18 @@
 
   // Bootstrap
   if (/Win/i.test(navigator.platform || navigator.userAgent || '')) {
+    document.body.classList.add('is-win');
     el.btnPickOpenFolder.textContent = 'Explorador…';
     el.btnPickNewBase.textContent = 'Explorador…';
+    if (el.btnSettingsPickRoot) el.btnSettingsPickRoot.textContent = 'Explorador…';
     el.openFolderPath.placeholder = 'C:\\Proyectos\\mi-proyecto';
     el.newProjectBase.placeholder = 'C:\\Proyectos';
+    if (el.settingsNewRootInput) el.settingsNewRootInput.placeholder = 'Ej: D:\\MisProyectos';
     document.querySelectorAll('.welcome-shortcuts kbd').forEach((node) => {
       if (node.textContent === 'Cmd') node.textContent = 'Ctrl';
+    });
+    document.querySelectorAll('.inspector .tab[title]').forEach((tab) => {
+      tab.title = tab.title.replace('Cmd+', 'Ctrl+');
     });
   }
   applyTheme(state.theme);

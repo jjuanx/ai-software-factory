@@ -11,7 +11,33 @@ const IS_WIN = process.platform === 'win32';
 const HOME_DIR = os.homedir();
 const FACTORY_HOME = process.env.FACTORY_HOME || path.resolve(__dirname, '..');
 const PROMPTS_DIR = path.join(FACTORY_HOME, 'prompts');
+const CONFIG_FILE = path.join(HOME_DIR, '.ai-factory', 'config.json');
 let EFFORT = process.env.FACTORY_EFFORT || '';
+
+function loadSavedFactoryConfig() {
+  try {
+    if (!fs.existsSync(CONFIG_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+const SAVED_CONFIG = loadSavedFactoryConfig();
+
+function getConfiguredPhaseAgent(phase, fallback) {
+  const candidate = SAVED_CONFIG.phaseAgents && SAVED_CONFIG.phaseAgents[phase];
+  return ['gemini', 'sonnet', 'opus'].includes(candidate) ? candidate : fallback;
+}
+
+function applyConfiguredPhaseEffort(phase) {
+  if (EFFORT) return;
+  const candidate = SAVED_CONFIG.phaseEfforts && SAVED_CONFIG.phaseEfforts[phase];
+  if (['low', 'medium', 'high', 'max'].includes(candidate)) {
+    EFFORT = candidate;
+  }
+}
 
 function buildSanitizedEnv() {
   const env = { ...process.env };
@@ -590,7 +616,8 @@ function runGitCapture(gitArgs, allowExit1 = false) {
 }
 
 function cmdAudit(args) {
-  const { agent, notes } = parsePhaseFlags(args, 'opus');
+  const { agent, notes } = parsePhaseFlags(args, getConfiguredPhaseAgent('audit', 'opus'));
+  applyConfiguredPhaseEffort('audit');
   try {
     runGitCapture(['rev-parse', '--is-inside-work-tree']);
   } catch {
@@ -910,7 +937,8 @@ async function main() {
       cmdInit(rest);
       break;
     case 'discover': {
-      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('discover', 'gemini'));
+      applyConfiguredPhaseEffort('discover');
       if (!notes) {
         console.error('Error: Indica la idea inicial. Ejemplo: factory discover "Sistema de pagos"');
         process.exit(1);
@@ -923,7 +951,8 @@ async function main() {
       break;
     }
     case 'spec': {
-      const { agent, notes } = parsePhaseFlags(rest, 'opus');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('spec', 'opus'));
+      applyConfiguredPhaseEffort('spec');
       if (!notes && !fs.existsSync('docs/factory/intent.md')) {
         console.error('Error: Debes indicar una descripción. Ejemplo: factory spec "Añadir login OAuth"');
         process.exit(1);
@@ -941,7 +970,8 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('plan', 'gemini'));
+      applyConfiguredPhaseEffort('plan');
       if (agent === 'gemini') {
         invokeGeminiPhase('plan-atomic.md', notes);
       } else {
@@ -957,7 +987,8 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('test-gen', 'gemini'));
+      applyConfiguredPhaseEffort('test-gen');
       if (agent === 'gemini') {
         invokeGeminiPhase('testgen-gemini.md', notes);
       } else {
@@ -969,9 +1000,11 @@ async function main() {
       break;
     }
     case 'build':
-      runBuildPhase('gemini', rest);
+      applyConfiguredPhaseEffort('build');
+      runBuildPhase(getConfiguredPhaseAgent('build', 'gemini'), rest);
       break;
     case 'build-pro':
+      applyConfiguredPhaseEffort('build');
       runBuildPhase('opus', rest);
       break;
     case 'qa': {
@@ -979,7 +1012,8 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero las fases previas.');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('qa', 'gemini'));
+      applyConfiguredPhaseEffort('qa');
       if (agent === 'gemini') {
         invokeGeminiPhase('qa-gemini.md', notes);
       } else {

@@ -361,7 +361,7 @@
           <button
             class="btn btn-ghost btn-sm btn-icon-label"
             id="btnToggleGrid"
-            title="Vista Grid / Mission Control de todas las sesiones activas (Ctrl+G)"
+            title="Vista Grid / Mission Control de todas las sesiones activas (Alt+G)"
             aria-label="Alternar vista Grid"
           >
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -399,7 +399,7 @@
           type="button"
           class="session-tab-grid-btn"
           id="btnTabBarGrid"
-          title="Ver todas las sesiones en cuadrícula (Ctrl+G)"
+          title="Ver todas las sesiones en cuadrícula (Alt+G)"
         >
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <rect x="1.8" y="1.8" width="5.2" height="5.2" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
@@ -723,27 +723,27 @@
     <aside class="inspector" id="inspector" aria-label="Inspector de artefactos">
       <div class="inspector-header">
         <div class="tabs" role="tablist" aria-label="Artefactos del proyecto">
-          <button class="tab" data-tab="intent" title="Intent · docs/factory/intent.md (Ctrl+1)">
+          <button class="tab" data-tab="intent" title="Intent · docs/factory/intent.md (Cmd+1)">
             <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-phase-discover"></use></svg>
             <span class="tab-label">intent</span>
           </button>
-          <button class="tab active" data-tab="spec" title="Spec · docs/factory/spec.md (Ctrl+2)">
+          <button class="tab active" data-tab="spec" title="Spec · docs/factory/spec.md (Cmd+2)">
             <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-phase-spec"></use></svg>
             <span class="tab-label">spec</span>
           </button>
-          <button class="tab" data-tab="plan" title="Plan · docs/factory/plan.md (Ctrl+3)">
+          <button class="tab" data-tab="plan" title="Plan · docs/factory/plan.md (Cmd+3)">
             <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-phase-plan"></use></svg>
             <span class="tab-label">plan</span>
           </button>
-          <button class="tab" data-tab="qa" title="QA · docs/factory/qa-report.md (Ctrl+4)">
+          <button class="tab" data-tab="qa" title="QA · docs/factory/qa-report.md (Cmd+4)">
             <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-phase-qa"></use></svg>
             <span class="tab-label">qa</span>
           </button>
-          <button class="tab" data-tab="diff" title="Git Status &amp; Diff (Ctrl+5)">
+          <button class="tab" data-tab="diff" title="Git Status &amp; Diff (Cmd+5)">
             <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-git-branch"></use></svg>
             <span class="tab-label">diff</span>
           </button>
-          <button class="tab" data-tab="attachments" title="Archivos adjuntos (Ctrl+6)">
+          <button class="tab" data-tab="attachments" title="Archivos adjuntos (Cmd+6)">
             <svg class="tab-icon" width="14" height="14" aria-hidden="true"><use href="#icon-paperclip"></use></svg>
             <span class="tab-label">adjuntos</span>
           </button>
@@ -1072,16 +1072,16 @@
 
         <section class="settings-section">
           <div class="settings-section-title">3. Carpetas raíz de proyectos</div>
-          <p class="settings-section-sub">Rutas adicionales donde escanear repositorios Git (además de <code>C:\PROYECTOS</code> y carpetas estándar).</p>
+          <p class="settings-section-sub">Rutas adicionales donde escanear repositorios Git (además de <code>~/Projects</code>, <code>C:\PROYECTOS</code> y carpetas estándar).</p>
           <div class="roots-list" id="settingsRootsList"></div>
           <div class="input-with-btn" style="margin-top:8px">
             <input
               type="text"
               id="settingsNewRootInput"
               class="text-input mono-input"
-              placeholder="Ej: D:\MisProyectos"
+              placeholder="Ej: ~/Proyectos"
             />
-            <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsPickRoot">Explorador…</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsPickRoot">Finder…</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btnSettingsAddRoot">Añadir</button>
           </div>
         </section>
