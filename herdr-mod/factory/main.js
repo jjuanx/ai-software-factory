@@ -17,6 +17,7 @@ import {
   closeOverlay,
   notify,
   checking,
+  window as appWindow,
 } from "herdr";
 
 const FACTORY_CLI_DEFAULT = "C:\\PROYECTOS\\ai-software-factory\\bin\\factory-cli.js";
@@ -90,11 +91,18 @@ function parsePlanProgress(text) {
   const lines = String(text || "").split(/\r?\n/);
   let done = 0;
   let pending = 0;
+  let nextTask = "";
   for (const l of lines) {
-    if (/^\s*[-*]\s*\[[xX]\]\s+/.test(l)) done += 1;
-    else if (/^\s*[-*]\s*\[\s\]\s+/.test(l)) pending += 1;
+    if (/^\s*[-*]\s*\[[xX]\]\s+/.test(l)) {
+      done += 1;
+    } else if (/^\s*[-*]\s*\[\s\]\s+/.test(l)) {
+      pending += 1;
+      if (!nextTask) {
+        nextTask = l.replace(/^\s*[-*]\s*\[\s\]\s+/, "").trim();
+      }
+    }
   }
-  return { done, pending, total: done + pending };
+  return { done, pending, total: done + pending, nextTask };
 }
 
 function checkSpecStatus(text) {
@@ -163,26 +171,34 @@ export default class FactoryMod extends View {
     };
 
     this.lastFolder = "";
+    this.lastFingerprint = "";
     this.artifacts = { spec: null, plan: null, intent: null, qa: null };
     this.recentRuns = [];
     this.loading = false;
+    this.refreshInFlight = false;
+    this.autoRefresh = localStorage.getItem("factory.autoRefresh") !== "false";
 
     if (checking()) return;
 
     this.refreshAll(cx);
-    cx.timer.every(6000, (cx) => {
-      const ctx = getActiveContext();
-      if (ctx.folder && ctx.folder !== this.lastFolder) {
-        this.refreshAll(cx);
-      }
+    cx.timer.every(3000, (cx) => {
+      if (!this.autoRefresh) return;
+      if (appWindow()?.visible === false) return;
+      this.refreshAll(cx, { silent: true });
     });
   }
 
-  refreshAll(cx) {
+  refreshAll(cx, opts = {}) {
+    const silent = Boolean(opts.silent);
+    if (this.refreshInFlight) return;
     const ctx = getActiveContext();
+    const folderChanged = (ctx.folder || "") !== this.lastFolder;
     this.lastFolder = ctx.folder || "";
-    this.loading = true;
-    cx.notify();
+    this.refreshInFlight = true;
+    if (!silent || folderChanged) {
+      this.loading = true;
+      cx.notify();
+    }
 
     cx.spawn(async (cx) => {
       try {
@@ -195,10 +211,11 @@ export default class FactoryMod extends View {
           readTextFile(runsPath).catch(() => null),
         ]);
 
+        let nextConfig = this.config;
         if (cfgRaw) {
           try {
             const parsed = JSON.parse(cfgRaw);
-            this.config = {
+            nextConfig = {
               preset: parsed.preset || "pattern-a",
               phaseAgents: { ...PRESETS[0].agents, ...(parsed.phaseAgents || {}) },
               phaseEfforts: { ...this.config.phaseEfforts, ...(parsed.phaseEfforts || {}) },
@@ -208,6 +225,7 @@ export default class FactoryMod extends View {
           }
         }
 
+        let nextRuns = [];
         if (runsRaw) {
           const lines = runsRaw.trim().split(/\r?\n/).filter(Boolean).slice(-25).reverse();
           const parsedRuns = [];
@@ -221,24 +239,45 @@ export default class FactoryMod extends View {
               // Skip bad line
             }
           }
-          this.recentRuns = parsedRuns.slice(0, 5);
-        } else {
-          this.recentRuns = [];
+          nextRuns = parsedRuns.slice(0, 5);
         }
 
+        let nextArtifacts = { spec: null, plan: null, intent: null, qa: null };
         if (ctx.folder) {
           const [spec, plan, intent, qa] = await Promise.all(
             ARTIFACT_FILES.map((a) =>
               readTextFile(joinPath(ctx.folder, "docs", "factory", a.file), { on: ctx.machine }).catch(() => null)
             )
           );
-          this.artifacts = { spec, plan, intent, qa };
-        } else {
-          this.artifacts = { spec: null, plan: null, intent: null, qa: null };
+          nextArtifacts = { spec, plan, intent, qa };
+        }
+
+        const fp = JSON.stringify([
+          ctx.folder || "",
+          nextConfig.preset,
+          nextRuns.length,
+          nextRuns[0]?.ts || "",
+          nextArtifacts.spec?.length || 0,
+          nextArtifacts.plan || "",
+          nextArtifacts.intent?.length || 0,
+          nextArtifacts.qa?.length || 0,
+        ]);
+
+        const changed = fp !== this.lastFingerprint;
+        this.lastFingerprint = fp;
+        this.config = nextConfig;
+        this.recentRuns = nextRuns;
+        this.artifacts = nextArtifacts;
+        if (changed || !silent || folderChanged) {
+          this.loading = false;
+          cx.notify();
         }
       } finally {
-        this.loading = false;
-        cx.notify();
+        this.refreshInFlight = false;
+        if (this.loading) {
+          this.loading = false;
+          cx.notify();
+        }
       }
     });
   }
@@ -511,6 +550,20 @@ export default class FactoryMod extends View {
             h_flex()
               .gap(5)
               .items_center()
+              .child(
+                pillBtn(
+                  "btn-live",
+                  this.autoRefresh ? "● Live" : "○ Pausa",
+                  this.autoRefresh,
+                  (_e, cx) => {
+                    this.autoRefresh = !this.autoRefresh;
+                    localStorage.setItem("factory.autoRefresh", String(this.autoRefresh));
+                    if (this.autoRefresh) this.refreshAll(cx, { silent: true });
+                    cx.notify();
+                  },
+                  t.working
+                )
+              )
               .child(pillBtn("btn-refresh", this.loading ? "…" : "↻", false, (_e, cx) => this.refreshAll(cx)))
               .when(isOverlay, (el) =>
                 el
@@ -606,6 +659,57 @@ export default class FactoryMod extends View {
                   .child(div().text_size(11.5).text_color(t.muted).child("Sin docs/factory/ en este repositorio"))
                   .child(pillBtn("btn-init-repo", "Inicializar", true, (_e, cx) => this.initRepo(cx)))
           )
+          .when(planStats.total > 0, (el) => {
+            const pct = Math.round((planStats.done / planStats.total) * 100);
+            const allDone = planStats.done === planStats.total;
+            return el.child(
+              v_flex()
+                .mt(4)
+                .p(8)
+                .rounded(8)
+                .bg(t.raised)
+                .border_1()
+                .border_color(allDone ? t.done : t.border)
+                .gap(5)
+                .child(
+                  h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                      div()
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(allDone ? t.done : t.foreground)
+                        .child(allDone ? `✓ Plan completado (${planStats.done}/${planStats.total})` : `Progreso del plan: ${planStats.done}/${planStats.total}`)
+                    )
+                    .child(div().text_size(11).font_medium().text_color(t.muted).child(`${pct}%`))
+                )
+                .child(
+                  div()
+                    .w_full()
+                    .h(5)
+                    .rounded(999)
+                    .bg(t.background)
+                    .overflow_hidden()
+                    .child(
+                      div()
+                        .h_full()
+                        .w(`${pct}%`)
+                        .rounded(999)
+                        .bg(allDone ? t.done : t.accent)
+                    )
+                )
+                .when(Boolean(planStats.nextTask), (sub) =>
+                  sub.child(
+                    div()
+                      .text_size(11)
+                      .text_color(t.muted)
+                      .truncate()
+                      .child(`Siguiente: ${planStats.nextTask}`)
+                  )
+                )
+            );
+          })
           // 3. Prompt input
           .child(sectionTitle("3 · Requerimiento / Nota rápida"))
           .child(
