@@ -131,8 +131,69 @@ function fmtTok(n) {
 function agentBadgeLabel(agent) {
   if (agent === "opus") return "Opus";
   if (agent === "sonnet") return "Sonnet";
+  if (agent === "deterministic") return "Determinista";
   return "Gemini";
 }
+
+function engineOf(agent) {
+  if (agent === "gemini") return "gemini";
+  if (agent === "opus" || agent === "sonnet") return "claude";
+  return null;
+}
+
+// % estimado de la suscripción a partir de la calibración en ~/.ai-factory/config.json (quota)
+function quotaPct(engine, usage, quotaCfg) {
+  if (!engine || !usage) return null;
+  const q = (quotaCfg && quotaCfg[engine]) || {};
+  const units = engine === "claude" ? (typeof usage.costUsd === "number" ? usage.costUsd : 0) : Number(usage.totalTokens || 0);
+  const cap = engine === "claude" ? q.weeklyUsd : q.weeklyTokens;
+  if (!units || !cap) return null;
+  return (units / cap) * 100;
+}
+
+function fmtPct(p) {
+  if (p === null || p === undefined) return "";
+  return p < 1 ? `~${p.toFixed(1)}%` : `~${Math.round(p)}%`;
+}
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m}m ${r}s` : `${m}m`;
+}
+
+function ago(iso) {
+  const t = Date.parse(iso || "");
+  if (!t) return "";
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 5) return "ahora";
+  if (s < 60) return `hace ${s}s`;
+  if (s < 3600) return `hace ${Math.floor(s / 60)}m`;
+  return `hace ${Math.floor(s / 3600)}h`;
+}
+
+const ACTIVITY_ICONS = {
+  read: "📖",
+  edit: "✏️",
+  run: "▶",
+  test: "🧪",
+  commit: "📦",
+  search: "🔎",
+  say: "💬",
+  phase: "🚀",
+  ok: "✅",
+  error: "❌",
+  tool: "🔧",
+};
+
+const PIPELINE_NODES = [
+  { id: "spec", label: "Spec + Plan", hint: "Entender la issue y dividirla en tareas" },
+  { id: "build", label: "Build", hint: "Implementar las tareas con TDD" },
+  { id: "verify", label: "Verify", hint: "Build y tests en código puro (0 tokens)" },
+  { id: "audit", label: "Audit", hint: "Revisión cruzada de solo lectura" },
+];
 
 export default class FactoryMod extends View {
   init(_props, cx) {
@@ -176,6 +237,9 @@ export default class FactoryMod extends View {
     this.lastFingerprint = "";
     this.artifacts = { spec: null, plan: null, intent: null, qa: null };
     this.recentRuns = [];
+    this.cwdRuns = [];
+    this.live = null;
+    this.quotaCfg = {};
     this.loading = false;
     this.refreshInFlight = false;
     this.autoRefresh = localStorage.getItem("factory.autoRefresh") !== "false";
@@ -214,6 +278,7 @@ export default class FactoryMod extends View {
         ]);
 
         let nextConfig = this.config;
+        let nextQuota = this.quotaCfg || {};
         if (cfgRaw) {
           try {
             const parsed = JSON.parse(cfgRaw);
@@ -222,54 +287,73 @@ export default class FactoryMod extends View {
               phaseAgents: { ...PRESETS[0].agents, ...(parsed.phaseAgents || {}) },
               phaseEfforts: { ...this.config.phaseEfforts, ...(parsed.phaseEfforts || {}) },
             };
+            nextQuota = parsed.quota || {};
           } catch {
             // Keep defaults
           }
         }
 
+        let nextAllRuns = [];
         let nextRuns = [];
         if (runsRaw) {
-          const lines = runsRaw.trim().split(/\r?\n/).filter(Boolean).slice(-25).reverse();
-          const parsedRuns = [];
+          const lines = runsRaw.trim().split(/\r?\n/).filter(Boolean).slice(-120).reverse();
           for (const l of lines) {
             try {
               const obj = JSON.parse(l);
+              nextAllRuns.push(obj);
               if (!ctx.folder || !obj.cwd || obj.cwd.toLowerCase() === ctx.folder.toLowerCase()) {
-                parsedRuns.push(obj);
+                nextRuns.push(obj);
               }
             } catch {
               // Skip bad line
             }
           }
-          nextRuns = parsedRuns.slice(0, 5);
+          nextRuns = nextRuns.slice(0, 5);
         }
 
         let nextArtifacts = { spec: null, plan: null, intent: null, qa: null };
+        let nextLive = null;
         if (ctx.folder) {
-          const [spec, plan, intent, qa] = await Promise.all(
-            ARTIFACT_FILES.map((a) =>
+          const [spec, plan, intent, qa, liveRaw] = await Promise.all([
+            ...ARTIFACT_FILES.map((a) =>
               readTextFile(joinPath(ctx.folder, "docs", "factory", a.file), { on: ctx.machine }).catch(() => null)
-            )
-          );
+            ),
+            readTextFile(joinPath(ctx.folder, "docs", "factory", ".factory-live.json"), { on: ctx.machine }).catch(() => null),
+          ]);
           nextArtifacts = { spec, plan, intent, qa };
+          if (liveRaw) {
+            try {
+              nextLive = JSON.parse(liveRaw);
+            } catch {
+              nextLive = null;
+            }
+          }
         }
 
         const fp = JSON.stringify([
           ctx.folder || "",
           nextConfig.preset,
+          nextQuota,
+          nextAllRuns.length,
           nextRuns.length,
           nextRuns[0]?.ts || "",
           nextArtifacts.spec?.length || 0,
           nextArtifacts.plan || "",
           nextArtifacts.intent?.length || 0,
           nextArtifacts.qa?.length || 0,
+          nextLive?.updatedAt || "",
+          nextLive?.active || false,
+          nextLive?.activity?.length || 0,
         ]);
 
         const changed = fp !== this.lastFingerprint;
         this.lastFingerprint = fp;
         this.config = nextConfig;
+        this.quotaCfg = nextQuota;
+        this.cwdRuns = nextAllRuns;
         this.recentRuns = nextRuns;
         this.artifacts = nextArtifacts;
+        this.live = nextLive;
         if (changed || !silent || folderChanged) {
           this.loading = false;
           cx.notify();
@@ -736,6 +820,134 @@ export default class FactoryMod extends View {
                 )
             );
           })
+          // 2b. Visual Pipeline + Live Human Activity Feed
+          .when(hasFactory || Boolean(this.live), (el) => {
+            const liveNodes = this.live?.nodes || {};
+            const liveAct = Array.isArray(this.live?.activity) ? this.live.activity.slice(-8).reverse() : [];
+            const isActive = Boolean(this.live?.active);
+            const cur = this.live?.current;
+
+            const nodeState = (id) => {
+              const n = liveNodes[id];
+              if (n && n.status) return n;
+              if (id === "spec" && specCheck.ready) return { status: "done", agent: agentsMap.spec };
+              if (id === "build" && planStats.total > 0 && planStats.pending === 0) return { status: "done", agent: agentsMap.build };
+              return { status: "pending", agent: id === "verify" ? "deterministic" : agentsMap[id] };
+            };
+
+            return el
+              .child(sectionTitle("Flujo en vivo"))
+              .child(
+                h_flex()
+                  .gap(4)
+                  .children(
+                    PIPELINE_NODES.map((node, idx) => {
+                      const st = nodeState(node.id);
+                      const isRun = st.status === "running";
+                      const isDone = st.status === "done";
+                      const isFail = st.status === "failed";
+                      const icon = isRun ? "●" : isDone ? "✓" : isFail ? "✕" : "○";
+                      const color = isRun ? t.working : isDone ? t.done : isFail ? t.blocked : t.dim;
+                      const bColor = isRun ? t.working : isDone ? t.done : isFail ? t.blocked : t.border;
+                      const sub = isRun
+                        ? `${agentBadgeLabel(st.agent)}…`
+                        : st.durationSec
+                        ? `${fmtDur(st.durationSec)}`
+                        : node.id === "verify"
+                        ? "0 tok"
+                        : agentBadgeLabel(st.agent || agentsMap[node.id]);
+
+                      return h_flex()
+                        .id(`pipe-node-${node.id}`)
+                        .flex_1()
+                        .min_w(0)
+                        .items_center()
+                        .gap(4)
+                        .child(
+                          v_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .px(6)
+                            .py(5)
+                            .rounded(7)
+                            .bg(isRun ? t.selected : t.raised)
+                            .border_1()
+                            .border_color(bColor)
+                            .gap(2)
+                            .child(
+                              h_flex()
+                                .items_center()
+                                .gap(4)
+                                .child(div().text_size(10.5).font_semibold().text_color(color).child(icon))
+                                .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(node.label))
+                            )
+                            .child(div().text_size(10).text_color(isRun ? t.foreground : t.muted).truncate().child(sub))
+                        )
+                        .when(idx < PIPELINE_NODES.length - 1, (arrow) =>
+                          arrow.child(div().text_size(10).text_color(t.dim).child("→"))
+                        );
+                    })
+                  )
+              )
+              .when(liveAct.length > 0 || isActive, (feed) =>
+                feed.child(
+                  v_flex()
+                    .mt(5)
+                    .p(9)
+                    .rounded(8)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(isActive ? t.working : t.border)
+                    .gap(5)
+                    .child(
+                      h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(6)
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .text_size(11.5)
+                            .font_semibold()
+                            .text_color(isActive ? t.working : this.live?.exitCode === 0 ? t.done : t.blocked)
+                            .truncate()
+                            .child(
+                              isActive
+                                ? `● ${cur ? `${cur.phase} (${agentBadgeLabel(cur.agent)}): ${cur.action}` : "Ejecutando factoría…"}`
+                                : this.live?.exitCode === 0
+                                ? "✓ Última ejecución completada"
+                                : `✕ Detenida (código ${this.live?.exitCode ?? 1})`
+                            )
+                        )
+                        .child(div().text_size(10).text_color(t.dim).child(ago(this.live?.updatedAt)))
+                    )
+                    .child(
+                      v_flex()
+                        .gap(3)
+                        .children(
+                          liveAct.map((ev, i) =>
+                            h_flex()
+                              .id(`live-act-${i}`)
+                              .gap(6)
+                              .items_center()
+                              .child(div().text_size(11).child(ACTIVITY_ICONS[ev.kind] || "•"))
+                              .child(
+                                div()
+                                  .flex_1()
+                                  .min_w(0)
+                                  .text_size(11)
+                                  .text_color(i === 0 ? t.foreground : t.muted)
+                                  .truncate()
+                                  .child(ev.text)
+                              )
+                              .child(div().text_size(10).text_color(t.dim).child(ago(ev.ts)))
+                          )
+                        )
+                    )
+                )
+              );
+          })
           // 3. Prompt input
           .child(sectionTitle("3 · Requerimiento / Nota rápida"))
           .child(
@@ -860,43 +1072,91 @@ export default class FactoryMod extends View {
                 .child(pillBtn("adv-build-pro", "Build Pro (Opus)", false, (_e, cx) => this.launchPhase("build-pro", cx)))
             )
           )
-          // 5. Local observability (runs.jsonl)
-          .when(this.recentRuns.length > 0, (el) =>
-            el
-              .child(sectionTitle("5 · Últimas ejecuciones (runs.jsonl)"))
+          // 5. Local observability (quota + runs.jsonl)
+          .when(this.cwdRuns.length > 0 || this.recentRuns.length > 0, (el) => {
+            const now = Date.now();
+            const sumEngine = (eng, ms) =>
+              this.cwdRuns
+                .filter((r) => engineOf(r.agent) === eng && now - Date.parse(r.ts || "") <= ms)
+                .reduce(
+                  (acc, r) =>
+                    acc + (eng === "claude" ? (typeof r.usage?.costUsd === "number" ? r.usage.costUsd : 0) : Number(r.usage?.totalTokens || 0)),
+                  0
+                );
+            const claude7d = sumEngine("claude", 7 * 24 * 3600 * 1000);
+            const claude5h = sumEngine("claude", 5 * 3600 * 1000);
+            const gemini7d = sumEngine("gemini", 7 * 24 * 3600 * 1000);
+            const qClaudeW = this.quotaCfg?.claude?.weeklyUsd;
+            const qClaude5h = this.quotaCfg?.claude?.fiveHourUsd;
+            const qGeminiW = this.quotaCfg?.gemini?.weeklyTokens;
+            const claudePctStr = qClaudeW ? ` (~${((claude7d / qClaudeW) * 100).toFixed(1)}% sem)` : "";
+            const claude5hStr = qClaude5h ? ` (~${((claude5h / qClaude5h) * 100).toFixed(1)}% 5h)` : "";
+            const geminiPctStr = qGeminiW ? ` (~${((gemini7d / qGeminiW) * 100).toFixed(1)}% sem)` : "";
+
+            return el
+              .child(sectionTitle("5 · Consumo y ejecuciones"))
               .child(
                 v_flex()
-                  .gap(4)
-                  .children(
-                    this.recentRuns.map((r, i) =>
-                      h_flex()
-                        .id(`run-row-${i}`)
-                        .px(9)
-                        .py(5)
-                        .rounded(6)
-                        .bg(t.raised)
-                        .justify_between()
-                        .items_center()
-                        .child(
-                          div()
-                            .text_size(11)
-                            .text_color(t.foreground)
-                            .child(`${r.phase} · ${r.agent}${r.effort && r.effort !== "-" ? ` (${r.effort})` : ""}`)
-                        )
-                        .child(
-                          div()
-                            .text_size(11)
-                            .text_color(r.exitCode === 0 ? t.working : t.blocked)
-                            .child(
-                              `${r.usage?.totalTokens ? `${fmtTok(r.usage.totalTokens)} tok · ` : ""}${r.durationSec ?? 0}s · ${
-                                r.exitCode === 0 ? "OK" : `ERR ${r.exitCode}`
-                              }`
-                            )
-                        )
-                    )
+                  .mb(4)
+                  .p(8)
+                  .rounded(8)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .gap(3)
+                  .child(
+                    h_flex()
+                      .justify_between()
+                      .child(div().text_size(11).text_color(t.foreground).child(`Claude (7d): $${claude7d.toFixed(2)} eq${claudePctStr}`))
+                      .child(div().text_size(11).text_color(t.muted).child(`5h: $${claude5h.toFixed(2)}${claude5hStr}`))
+                  )
+                  .child(
+                    h_flex()
+                      .justify_between()
+                      .child(div().text_size(11).text_color(t.foreground).child(`Gemini (7d): ${fmtTok(gemini7d) || "0"} tok${geminiPctStr}`))
+                      .when(!qClaudeW && !qGeminiW, (tip) =>
+                        tip.child(div().text_size(10).text_color(t.dim).child("Calibrar: factory quota calibrate claude <%>"))
+                      )
                   )
               )
-          )
+              .when(this.recentRuns.length > 0, (list) =>
+                list.child(
+                  v_flex()
+                    .gap(4)
+                    .children(
+                      this.recentRuns.map((r, i) => {
+                        const eng = engineOf(r.agent);
+                        const p = quotaPct(eng, r.usage, this.quotaCfg);
+                        const pctPart = p !== null ? ` (${fmtPct(p)})` : "";
+                        return h_flex()
+                          .id(`run-row-${i}`)
+                          .px(9)
+                          .py(5)
+                          .rounded(6)
+                          .bg(t.raised)
+                          .justify_between()
+                          .items_center()
+                          .child(
+                            div()
+                              .text_size(11)
+                              .text_color(t.foreground)
+                              .child(`${r.phase} · ${r.agent}${r.effort && r.effort !== "-" ? ` (${r.effort})` : ""}`)
+                          )
+                          .child(
+                            div()
+                              .text_size(11)
+                              .text_color(r.exitCode === 0 ? t.working : t.blocked)
+                              .child(
+                                `${r.usage?.totalTokens ? `${fmtTok(r.usage.totalTokens)} tok${pctPart} · ` : ""}${r.durationSec ?? 0}s · ${
+                                  r.exitCode === 0 ? "OK" : `ERR ${r.exitCode}`
+                                }`
+                              )
+                          );
+                      })
+                    )
+                )
+              );
+          })
       );
   }
 }

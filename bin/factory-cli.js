@@ -165,6 +165,7 @@ Flujo completo / utilidades:
   qa [--agent A] [notas]          QA funcional en qa-report.md [${cfg.phaseAgents.qa}]
   preset [pattern-a|pattern-b|full-gemini|claude-heavy]
                                   Muestra o cambia el patrón predefinido activo
+  quota [set|calibrate]           Uso de la factoría en 5h / 7 días y % estimado de la suscripción
   worktree <list|add|remove>      Gestiona git worktrees aislados
   status                          Estado de artefactos y progreso de plan.md
   ui                              Arranca la interfaz web local (puerto 4321)
@@ -323,6 +324,354 @@ function summarizeToolTarget(input) {
   return s.length > 72 ? `${s.slice(0, 72)}…` : s;
 }
 
+// ---------------------------------------------------------------------------
+// Live state (docs/factory/.factory-live.json) — read by the Herdr Factory mod
+// to draw the pipeline + human activity feed instead of raw terminal noise.
+// ---------------------------------------------------------------------------
+const LIVE_REL = path.join('docs', 'factory', '.factory-live.json');
+const LIVE_MAX_ACTIVITY = 40;
+let LIVE = null;
+let LIVE_LAST_FLUSH = 0;
+
+function phaseNode(phase) {
+  if (['spec-plan', 'spec', 'plan', 'discover'].includes(phase)) return 'spec';
+  if (['build', 'build-fix', 'build-pro', 'test-gen'].includes(phase)) return 'build';
+  if (phase === 'verify') return 'verify';
+  if (phase === 'audit') return 'audit';
+  return null;
+}
+
+function ensureLiveExcluded() {
+  try {
+    const excludePath = runGitCapture(['rev-parse', '--git-path', 'info/exclude']).trim();
+    if (!excludePath) return;
+    const entry = 'docs/factory/.factory-live.json';
+    const current = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+    if (current.split(/\r?\n/).some((l) => l.trim() === entry)) return;
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    fs.appendFileSync(excludePath, `${current && !current.endsWith('\n') ? '\n' : ''}${entry}\n`, 'utf8');
+  } catch {
+    // Not a git repo: nothing to exclude
+  }
+}
+
+function liveBegin(mode) {
+  let prevNodes = {};
+  try {
+    if (fs.existsSync(LIVE_REL)) prevNodes = JSON.parse(fs.readFileSync(LIVE_REL, 'utf8')).nodes || {};
+  } catch {
+    prevNodes = {};
+  }
+  // A new Spec+Plan / Autopilot from scratch resets the whole pipeline.
+  if (mode === 'spec-plan' || mode === 'spec' || mode === 'discover') prevNodes = {};
+  for (const k of Object.keys(prevNodes)) {
+    if (prevNodes[k] && prevNodes[k].status === 'running') prevNodes[k].status = 'failed';
+  }
+  LIVE = {
+    runId: `${Date.now().toString(36)}-${process.pid}`,
+    mode,
+    pid: process.pid,
+    active: true,
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    current: null,
+    nodes: prevNodes,
+    activity: [],
+    exitCode: null,
+  };
+  ensureLiveExcluded();
+  liveFlush(true);
+}
+
+function liveFlush(force = false) {
+  if (!LIVE) return;
+  const now = Date.now();
+  if (!force && now - LIVE_LAST_FLUSH < 700) return;
+  LIVE_LAST_FLUSH = now;
+  LIVE.updatedAt = new Date().toISOString();
+  try {
+    fs.mkdirSync(path.dirname(LIVE_REL), { recursive: true });
+    const tmp = `${LIVE_REL}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(LIVE), 'utf8');
+    fs.renameSync(tmp, LIVE_REL);
+  } catch {
+    // Observability must never break a run
+  }
+}
+
+function liveNodeStart(phase, agent) {
+  const node = phaseNode(phase);
+  if (!LIVE || !node) return;
+  LIVE.nodes[node] = {
+    ...(LIVE.nodes[node] || {}),
+    status: 'running',
+    phase,
+    agent,
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+  };
+  LIVE.current = { node, phase, agent, action: 'Arrancando…' };
+  liveActivity('phase', `${phaseTitle(phase)} con ${agentTitle(agent)}`, true);
+}
+
+function liveNodeEnd(phase, agent, ok, durationSec, usage) {
+  const node = phaseNode(phase);
+  if (!LIVE || !node) return;
+  LIVE.nodes[node] = {
+    ...(LIVE.nodes[node] || {}),
+    status: ok ? 'done' : 'failed',
+    phase,
+    agent,
+    endedAt: new Date().toISOString(),
+    durationSec,
+    usage: usage || null,
+  };
+  if (LIVE.current && LIVE.current.node === node) LIVE.current = null;
+  liveActivity(ok ? 'ok' : 'error', `${phaseTitle(phase)} ${ok ? 'terminado' : 'falló'} (${formatDuration(durationSec)})`, true);
+}
+
+function liveActivity(kind, text, force = false) {
+  if (!LIVE || !text) return;
+  const clean = String(text).replace(/\s+/g, ' ').trim();
+  if (!clean) return;
+  const last = LIVE.activity[LIVE.activity.length - 1];
+  if (last && last.text === clean && last.kind === kind) return;
+  LIVE.activity.push({ ts: new Date().toISOString(), kind, text: clean.length > 180 ? `${clean.slice(0, 180)}…` : clean });
+  if (LIVE.activity.length > LIVE_MAX_ACTIVITY) LIVE.activity.splice(0, LIVE.activity.length - LIVE_MAX_ACTIVITY);
+  if (LIVE.current && ['read', 'edit', 'run', 'search', 'test', 'commit', 'tool', 'say'].includes(kind)) {
+    LIVE.current.action = clean;
+  }
+  liveFlush(force);
+}
+
+function liveEnd(code) {
+  if (!LIVE || !LIVE.active) return;
+  LIVE.active = false;
+  LIVE.exitCode = code;
+  LIVE.current = null;
+  for (const k of Object.keys(LIVE.nodes)) {
+    if (LIVE.nodes[k] && LIVE.nodes[k].status === 'running') LIVE.nodes[k].status = code === 0 ? 'done' : 'failed';
+  }
+  liveActivity(code === 0 ? 'ok' : 'error', code === 0 ? 'Factoría terminada' : `Factoría detenida (código ${code})`, true);
+  liveFlush(true);
+}
+
+function phaseTitle(phase) {
+  const map = {
+    'spec-plan': 'Spec + Plan',
+    spec: 'Spec',
+    plan: 'Plan',
+    discover: 'Discover',
+    build: 'Build',
+    'build-fix': 'Ronda de fix',
+    'build-pro': 'Build Pro',
+    'test-gen': 'Tests TDD',
+    verify: 'Verify',
+    audit: 'Audit',
+    qa: 'QA',
+  };
+  return map[phase] || phase;
+}
+
+function agentTitle(agent) {
+  if (agent === 'opus') return 'Claude Opus';
+  if (agent === 'sonnet') return 'Claude Sonnet';
+  if (agent === 'gemini') return 'Gemini';
+  return agent || '';
+}
+
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m}m ${r}s` : `${m}m`;
+}
+
+function shortPath(p) {
+  if (!p) return '';
+  let s = String(p).replace(/\\/g, '/');
+  const cwd = process.cwd().replace(/\\/g, '/');
+  if (s.toLowerCase().startsWith(`${cwd.toLowerCase()}/`)) s = s.slice(cwd.length + 1);
+  const parts = s.split('/');
+  return parts.length > 3 ? `…/${parts.slice(-3).join('/')}` : s;
+}
+
+// Translates raw tool calls (Claude + agy) into short Spanish sentences.
+function humanizeTool(name, input) {
+  const n = String(name || '').toLowerCase();
+  const inp = input && typeof input === 'object' ? input : {};
+  const file = inp.file_path || inp.Path || inp.path || inp.TargetFile || inp.AbsolutePath || '';
+  const cmdLine = String(inp.command || inp.CommandLine || '').replace(/\s+/g, ' ').trim();
+  const pattern = inp.pattern || inp.Pattern || inp.query || inp.Query || '';
+  const cut = (s, max = 90) => (s.length > max ? `${s.slice(0, max)}…` : s);
+
+  if (/^(read|view_file|read_file|notebookread|view_code_item)$/.test(n)) {
+    return { kind: 'read', icon: '📖', text: `Leyendo ${shortPath(file) || 'archivo'}` };
+  }
+  if (/(edit|write|replace|sed_file|notebook_edit|create_file)/.test(n)) {
+    return { kind: 'edit', icon: '✏️ ', text: `Editando ${shortPath(file) || 'archivo'}` };
+  }
+  if (/(bash|run_command|shell|powershell|exec)/.test(n)) {
+    if (/\bgit\s+commit\b/.test(cmdLine)) {
+      const m = cmdLine.match(/-m\s+["']([^"']+)["']/);
+      return { kind: 'commit', icon: '📦', text: `Commit: ${cut(m ? m[1] : 'cambios', 100)}` };
+    }
+    if (/(\btest\b|deno test|node --test|vitest|jest|pytest|check\.sh|npm run build|tsc\b)/.test(cmdLine)) {
+      return { kind: 'test', icon: '🧪', text: `Probando: ${cut(cmdLine)}` };
+    }
+    return { kind: 'run', icon: '▶ ', text: `Ejecutando: ${cut(cmdLine || 'comando')}` };
+  }
+  if (/(grep|glob|search|find|list_dir|^ls$)/.test(n)) {
+    return { kind: 'search', icon: '🔎', text: `Buscando ${cut(String(pattern || shortPath(file) || inp.DirectoryPath || ''), 70)}`.trim() };
+  }
+  if (/todo/.test(n)) return { kind: 'tool', icon: '🗒 ', text: 'Actualizando su lista de tareas' };
+  const target = summarizeToolTarget(inp);
+  return { kind: 'tool', icon: '🔧', text: `${name}${target ? ` ${target}` : ''}` };
+}
+
+function lastMeaningfulSentence(text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*\-\s`]+/, '').trim())
+    .filter((l) => l.length > 3);
+  return lines.length ? lines[0] : '';
+}
+
+// ---------------------------------------------------------------------------
+// Subscription quota estimate (configurable + calibratable, never exact)
+// ---------------------------------------------------------------------------
+function engineOf(agent) {
+  if (agent === 'gemini') return 'gemini';
+  if (agent === 'opus' || agent === 'sonnet') return 'claude';
+  return null;
+}
+
+function quotaUnits(engine, usage) {
+  if (!usage) return 0;
+  if (engine === 'claude') return typeof usage.costUsd === 'number' ? usage.costUsd : 0;
+  if (engine === 'gemini') return Number(usage.totalTokens || 0);
+  return 0;
+}
+
+function quotaPct(engine, usage, cfg = loadFactoryConfig()) {
+  const q = (cfg.quota && cfg.quota[engine]) || {};
+  const units = quotaUnits(engine, usage);
+  if (!units) return { weekly: null, fiveHour: null };
+  const weeklyCap = engine === 'claude' ? q.weeklyUsd : q.weeklyTokens;
+  const fiveCap = engine === 'claude' ? q.fiveHourUsd : q.fiveHourTokens;
+  return {
+    weekly: weeklyCap ? Number(((units / weeklyCap) * 100).toFixed(1)) : null,
+    fiveHour: fiveCap ? Number(((units / fiveCap) * 100).toFixed(1)) : null,
+  };
+}
+
+function quotaLabel(engine, usage) {
+  if (!engine) return '';
+  const p = quotaPct(engine, usage);
+  if (p.weekly === null && p.fiveHour === null) return ' (cuota sin calibrar: factory quota calibrate)';
+  const parts = [];
+  if (p.weekly !== null) parts.push(`~${p.weekly}% semanal`);
+  if (p.fiveHour !== null) parts.push(`~${p.fiveHour}% de 5h`);
+  return ` (${parts.join(' · ')})`;
+}
+
+function readRunsLog() {
+  if (!fs.existsSync(RUNS_LOG_FILE)) return [];
+  return fs
+    .readFileSync(RUNS_LOG_FILE, 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
+function cmdQuota(args) {
+  const cfg = loadFactoryConfig();
+  cfg.quota = cfg.quota || {};
+  const action = args[0];
+
+  if (action === 'set') {
+    const engine = args[1];
+    const key = args[2];
+    const value = Number(args[3]);
+    const keyMap = {
+      claude: { 'weekly-usd': 'weeklyUsd', '5h-usd': 'fiveHourUsd' },
+      gemini: { 'weekly-tokens': 'weeklyTokens', '5h-tokens': 'fiveHourTokens' },
+    };
+    if (!keyMap[engine] || !keyMap[engine][key] || !(value > 0)) {
+      console.error('Uso: factory quota set claude <weekly-usd|5h-usd> <valor>\n     factory quota set gemini <weekly-tokens|5h-tokens> <valor>');
+      process.exit(1);
+    }
+    cfg.quota[engine] = { ...(cfg.quota[engine] || {}), [keyMap[engine][key]]: value };
+    saveFactoryConfig(cfg);
+    console.log(`Cuota ${engine}.${keyMap[engine][key]} = ${value}`);
+    return;
+  }
+
+  if (action === 'calibrate') {
+    // factory quota calibrate claude 4 [--5h 18]
+    // "La última ejecución de Claude me gastó un 4% semanal (y 18% de las 5h)"
+    const engine = args[1];
+    const weeklyPct = Number(args[2]);
+    const fiveIdx = args.indexOf('--5h');
+    const fivePct = fiveIdx >= 0 ? Number(args[fiveIdx + 1]) : null;
+    if (!['claude', 'gemini'].includes(engine) || !(weeklyPct > 0)) {
+      console.error('Uso: factory quota calibrate <claude|gemini> <% semanal que gastó la última ejecución> [--5h <% de 5h>]');
+      console.error('Ej.: mira /usage antes y después de una fase y pon la diferencia.');
+      process.exit(1);
+    }
+    const last = readRunsLog().reverse().find((r) => engineOf(r.agent) === engine && quotaUnits(engine, r.usage) > 0);
+    if (!last) {
+      console.error(`No hay ejecuciones de ${engine} con uso registrado en ${RUNS_LOG_FILE}.`);
+      process.exit(1);
+    }
+    const units = quotaUnits(engine, last.usage);
+    const q = { ...(cfg.quota[engine] || {}) };
+    if (engine === 'claude') {
+      q.weeklyUsd = Number((units / (weeklyPct / 100)).toFixed(2));
+      if (fivePct > 0) q.fiveHourUsd = Number((units / (fivePct / 100)).toFixed(2));
+    } else {
+      q.weeklyTokens = Math.round(units / (weeklyPct / 100));
+      if (fivePct > 0) q.fiveHourTokens = Math.round(units / (fivePct / 100));
+    }
+    cfg.quota[engine] = q;
+    saveFactoryConfig(cfg);
+    console.log(`Calibrado con ${last.phase} (${last.ts}): ${JSON.stringify(q)}`);
+    return;
+  }
+
+  // Default: rolling usage of the factory in the last 5h / 7 days
+  const runs = readRunsLog();
+  const now = Date.now();
+  console.log('Uso de la factoría (solo lo lanzado con factory, no tus sesiones manuales):\n');
+  for (const engine of ['claude', 'gemini']) {
+    const sum = (ms) =>
+      runs
+        .filter((r) => engineOf(r.agent) === engine && now - Date.parse(r.ts) <= ms)
+        .reduce((acc, r) => acc + quotaUnits(engine, r.usage), 0);
+    const w = sum(7 * 24 * 3600 * 1000);
+    const f = sum(5 * 3600 * 1000);
+    const q = cfg.quota[engine] || {};
+    const unit = engine === 'claude' ? 'USD-eq' : 'tokens';
+    const wCap = engine === 'claude' ? q.weeklyUsd : q.weeklyTokens;
+    const fCap = engine === 'claude' ? q.fiveHourUsd : q.fiveHourTokens;
+    const fmt = (v) => (engine === 'claude' ? `$${v.toFixed(2)}` : formatTokenShort(v));
+    console.log(
+      `  ${engine.padEnd(7)} 7 días: ${fmt(w)} ${unit}${wCap ? ` (~${((w / wCap) * 100).toFixed(1)}% semanal)` : ''} · 5h: ${fmt(f)}${
+        fCap ? ` (~${((f / fCap) * 100).toFixed(1)}% de 5h)` : ''
+      }${!wCap && !fCap ? '  [sin calibrar]' : ''}`
+    );
+  }
+  console.log('\nCalibra con: factory quota calibrate claude <%> [--5h <%>]  (mira /usage antes y después de una fase)');
+}
+
 function runStreamingAgent(cmd, args, stdinText, engineKind) {
   return new Promise((resolve) => {
     const spec = resolveSpawnSpec(cmd, args);
@@ -339,7 +688,13 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
 
     let buffer = '';
     let emittedText = false;
+    let agyTextBuf = '';
     const seenAgySteps = new Set();
+    const flushAgyText = () => {
+      const s = lastMeaningfulSentence(agyTextBuf);
+      if (s) liveActivity('say', s);
+      agyTextBuf = '';
+    };
     const usage = {
       inputTokens: 0,
       outputTokens: 0,
@@ -367,14 +722,17 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
           const su = obj.step_update;
           if (su.text_delta) {
             emittedText = true;
+            agyTextBuf += su.text_delta;
             process.stdout.write(su.text_delta);
           } else if (su.step_type && su.step_type !== 'agent_response' && su.step_type !== 'user_input' && su.state === 'ACTIVE') {
             const stepKey = `${su.step_index ?? ''}:${su.tool_name || su.step_type}`;
             if (!seenAgySteps.has(stepKey)) {
               seenAgySteps.add(stepKey);
+              flushAgyText();
               const toolName = su.tool_name || (su.tool_info && su.tool_info.name) || su.step_type;
-              const detail = summarizeToolTarget(su.tool_info && su.tool_info.parameters);
-              process.stdout.write(`[Tool] ${toolName}${detail ? ` (${detail})` : ''}\n`);
+              const h = humanizeTool(toolName, su.tool_info && su.tool_info.parameters);
+              process.stdout.write(`\n${h.icon} ${h.text}\n`);
+              liveActivity(h.kind, h.text);
             }
           }
           if (su.usage && su.state === 'DONE') {
@@ -388,9 +746,12 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
         }
         if (obj.event === 'result' && obj.result) {
           const r = obj.result;
+          flushAgyText();
           if (!emittedText && r.response) {
             emittedText = true;
             process.stdout.write(String(r.response));
+            const s = lastMeaningfulSentence(r.response);
+            if (s) liveActivity('say', s);
           }
           if (r.usage) {
             usage.inputTokens = Number(r.usage.input_tokens || usage.inputTokens || 0);
@@ -410,10 +771,13 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
         for (const block of obj.message.content) {
           if (block.type === 'text' && block.text) {
             emittedText = true;
-            process.stdout.write(`${block.text}\n`);
+            process.stdout.write(`\n💬 ${block.text}\n`);
+            const s = lastMeaningfulSentence(block.text);
+            if (s) liveActivity('say', s);
           } else if (block.type === 'tool_use') {
-            const detail = summarizeToolTarget(block.input);
-            process.stdout.write(`[Tool] ${block.name}${detail ? ` (${detail})` : ''}\n`);
+            const h = humanizeTool(block.name, block.input);
+            process.stdout.write(`${h.icon} ${h.text}\n`);
+            liveActivity(h.kind, h.text);
           }
         }
         return;
@@ -861,6 +1225,8 @@ function runVerifyGate() {
     return { ok: true, skipped: true, output: '' };
   }
   console.log(`\n[Verify Gate] Ejecutando verificación determinista: ${detected.label} ...`);
+  liveNodeStart('verify', 'deterministic');
+  liveActivity('test', `Probando: ${detected.label}`, true);
   const spec = resolveSpawnSpec(detected.cmd, detected.args);
   const t0 = Date.now();
   const res = spawnSync(spec.cmd, spec.args, {
@@ -872,13 +1238,15 @@ function runVerifyGate() {
   const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
   if (combined) console.log(combined);
   const code = typeof res.status === 'number' ? res.status : 1;
+  const verifySec = Number(((Date.now() - t0) / 1000).toFixed(1));
   appendRunLog({
     phase: 'verify',
     agent: 'deterministic',
     effort: '-',
-    durationSec: Number(((Date.now() - t0) / 1000).toFixed(1)),
+    durationSec: verifySec,
     exitCode: code,
   });
+  liveNodeEnd('verify', 'deterministic', code === 0, verifySec, null);
   if (code === 0) {
     console.log(`[Verify Gate] OK (${detected.label})`);
     return { ok: true, skipped: false, output: combined };
@@ -918,16 +1286,19 @@ async function runTrackedPhase(phase, agent, fn) {
   LAST_RUN_USAGE = null;
   const t0 = Date.now();
   let code = 0;
+  liveNodeStart(phase, agent);
   try {
     const ret = await fn();
     if (typeof ret === 'number') code = ret;
   } catch (err) {
     code = 1;
+    const failSec = Number(((Date.now() - t0) / 1000).toFixed(1));
+    liveNodeEnd(phase, agent, false, failSec, LAST_RUN_USAGE);
     appendRunLog({
       phase,
       agent,
       effort: EFFORT || 'medium',
-      durationSec: Number(((Date.now() - t0) / 1000).toFixed(1)),
+      durationSec: failSec,
       exitCode: code,
       usage: LAST_RUN_USAGE,
     });
@@ -936,6 +1307,8 @@ async function runTrackedPhase(phase, agent, fn) {
   }
   const durationSec = Number(((Date.now() - t0) / 1000).toFixed(1));
   const u = LAST_RUN_USAGE;
+  const engine = engineOf(agent);
+  const qp = engine ? quotaPct(engine, u) : { weekly: null, fiveHour: null };
   appendRunLog({
     phase,
     agent,
@@ -943,7 +1316,9 @@ async function runTrackedPhase(phase, agent, fn) {
     durationSec,
     exitCode: code,
     usage: u,
+    quota: qp,
   });
+  liveNodeEnd(phase, agent, code === 0, durationSec, u ? { ...u, quota: qp } : null);
   if (u && (u.totalTokens > 0 || u.inputTokens > 0 || u.outputTokens > 0)) {
     const cachePart = u.cacheReadTokens ? ` (cache: ${formatTokenShort(u.cacheReadTokens)})` : '';
     const thinkPart = u.thinkingTokens ? ` · think: ${formatTokenShort(u.thinkingTokens)}` : '';
@@ -951,7 +1326,7 @@ async function runTrackedPhase(phase, agent, fn) {
     console.log(
       `\n[Factory Telemetry] ${phase} · ${agent} (${EFFORT || 'medium'}) · ${durationSec}s · in: ${formatTokenShort(
         u.inputTokens
-      )}${cachePart} · out: ${formatTokenShort(u.outputTokens)}${thinkPart} · total: ${formatTokenShort(u.totalTokens)}${costPart}`
+      )}${cachePart} · out: ${formatTokenShort(u.outputTokens)}${thinkPart} · total: ${formatTokenShort(u.totalTokens)}${costPart}${quotaLabel(engine, u)}`
     );
   }
   EFFORT = prevEffort;
@@ -980,6 +1355,7 @@ async function cmdAutopilot(args) {
   if (!isSpecReady()) {
     const hasIntent = fs.existsSync('docs/factory/intent.md') && fs.readFileSync('docs/factory/intent.md', 'utf8').trim().length > 250;
     if (userNote || hasIntent) {
+      if (LIVE) LIVE.nodes = {};
       const specAgent = cfg.phaseAgents.spec || 'opus';
       console.log(`\n=== [Autopilot 0/3] Spec + Plan (${specAgent}) ===`);
       const combinedNote = `${userNote || 'Lee docs/factory/intent.md y el repositorio actual.'}\n\nMODO EXPRESS (1 sola pasada): Además de escribir docs/factory/intent.md y docs/factory/spec.md, genera también docs/factory/plan.md con las tareas atómicas "- [ ] Tarea N: ..." listas para ejecutar con factory build. No dejes preguntas abiertas sin resolver en spec.md; toma decisiones razonables y documéntalas.`;
@@ -1451,7 +1827,17 @@ async function main() {
   const subcmd = argv[idx];
   const rest = argv.slice(idx + 1);
 
+  const LIVE_PHASES = ['discover', 'spec', 'spec-plan', 'plan', 'test-gen', 'build', 'build-pro', 'verify', 'qa', 'audit', 'autopilot'];
+  if (LIVE_PHASES.includes(subcmd)) {
+    liveBegin(subcmd);
+    process.on('exit', (c) => liveEnd(typeof c === 'number' ? c : 0));
+    process.on('SIGINT', () => process.exit(130));
+  }
+
   switch (subcmd) {
+    case 'quota':
+      cmdQuota(rest);
+      break;
     case 'init':
       cmdInit(rest);
       break;
