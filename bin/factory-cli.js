@@ -11,7 +11,98 @@ const IS_WIN = process.platform === 'win32';
 const HOME_DIR = os.homedir();
 const FACTORY_HOME = process.env.FACTORY_HOME || path.resolve(__dirname, '..');
 const PROMPTS_DIR = path.join(FACTORY_HOME, 'prompts');
+const CONFIG_FILE = path.join(HOME_DIR, '.ai-factory', 'config.json');
+const RUNS_LOG_FILE = path.join(HOME_DIR, '.ai-factory', 'runs.jsonl');
 let EFFORT = process.env.FACTORY_EFFORT || '';
+
+const FACTORY_PRESETS = {
+  'pattern-a': {
+    id: 'pattern-a',
+    name: 'Patrón A · Ahorro Claude',
+    phaseAgents: { discover: 'gemini', spec: 'opus', plan: 'gemini', 'test-gen': 'gemini', build: 'gemini', qa: 'gemini', audit: 'opus' },
+    phaseEfforts: { discover: 'medium', spec: 'high', plan: 'medium', 'test-gen': 'medium', build: 'medium', qa: 'medium', audit: 'high' },
+  },
+  'pattern-b': {
+    id: 'pattern-b',
+    name: 'Patrón B · Backend Crítico',
+    phaseAgents: { discover: 'gemini', spec: 'gemini', plan: 'opus', 'test-gen': 'gemini', build: 'opus', qa: 'gemini', audit: 'gemini' },
+    phaseEfforts: { discover: 'medium', spec: 'high', plan: 'high', 'test-gen': 'medium', build: 'high', qa: 'medium', audit: 'high' },
+  },
+  'full-gemini': {
+    id: 'full-gemini',
+    name: 'Full Gemini · Máximo ahorro',
+    phaseAgents: { discover: 'gemini', spec: 'gemini', plan: 'gemini', 'test-gen': 'gemini', build: 'gemini', qa: 'gemini', audit: 'gemini' },
+    phaseEfforts: { discover: 'medium', spec: 'high', plan: 'medium', 'test-gen': 'medium', build: 'medium', qa: 'medium', audit: 'high' },
+  },
+  'claude-heavy': {
+    id: 'claude-heavy',
+    name: 'Claude Heavy · Cross-Review Gemini',
+    phaseAgents: { discover: 'gemini', spec: 'opus', plan: 'sonnet', 'test-gen': 'sonnet', build: 'sonnet', qa: 'gemini', audit: 'gemini' },
+    phaseEfforts: { discover: 'medium', spec: 'high', plan: 'medium', 'test-gen': 'medium', build: 'medium', qa: 'medium', audit: 'high' },
+  },
+};
+
+function loadFactoryConfig() {
+  const def = FACTORY_PRESETS['pattern-a'];
+  const fallback = {
+    preset: 'pattern-a',
+    phaseAgents: { ...def.phaseAgents },
+    phaseEfforts: { ...def.phaseEfforts },
+    projectRoots: [],
+    autopilot: { enabled: false, pauseAfter: ['discover', 'spec'], buildAll: true, maxRounds: 2 },
+  };
+  try {
+    if (!fs.existsSync(CONFIG_FILE)) return fallback;
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    return {
+      ...fallback,
+      ...raw,
+      phaseAgents: { ...fallback.phaseAgents, ...(raw.phaseAgents || {}) },
+      phaseEfforts: { ...fallback.phaseEfforts, ...(raw.phaseEfforts || {}) },
+      autopilot: { ...fallback.autopilot, ...(raw.autopilot || {}) },
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveFactoryConfig(cfg) {
+  fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
+}
+
+function getConfiguredAgent(phase, fallback) {
+  const cfg = loadFactoryConfig();
+  return (cfg.phaseAgents && cfg.phaseAgents[phase]) || fallback;
+}
+
+function getConfiguredEffort(phase) {
+  if (EFFORT) return EFFORT;
+  const cfg = loadFactoryConfig();
+  return (cfg.phaseEfforts && cfg.phaseEfforts[phase]) || '';
+}
+
+function appendRunLog(entry) {
+  try {
+    fs.mkdirSync(path.dirname(RUNS_LOG_FILE), { recursive: true });
+    let branch = '';
+    try {
+      branch = execFileSync('git', ['branch', '--show-current'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } catch {
+      branch = '';
+    }
+    const record = {
+      ts: new Date().toISOString(),
+      project: path.basename(process.cwd()),
+      cwd: process.cwd(),
+      branch,
+      ...entry,
+    };
+    fs.appendFileSync(RUNS_LOG_FILE, `${JSON.stringify(record)}\n`, 'utf8');
+  } catch {
+    // Non-fatal observability write
+  }
+}
 
 function buildSanitizedEnv() {
   const env = { ...process.env };
@@ -50,37 +141,33 @@ function buildSanitizedEnv() {
 const SANITIZED_ENV = buildSanitizedEnv();
 
 function usage() {
-  console.log(`AI Software Factory — Orquestador Multi-Motor (Patrón A: Opus Spec/Audit + Gemini Build)
+  const cfg = loadFactoryConfig();
+  console.log(`AI Software Factory — Orquestador Multi-Motor (Patrón activo: ${cfg.preset})
 
 Uso:
   factory [--effort <nivel>] <subcomando> [argumentos]
 
-Subcomandos:
-  init [--force]         Inicializa docs/factory/{intent,spec,plan}.md,
-                         .claude/settings.json, CLAUDE.md y GEMINI.md
-  discover [--agent A] "<idea>"
-                         Fase 1: Office Hours (preguntas + intent.md) [def: gemini]
-  spec [--agent A] "<descripción>"
-                         Fase 2: Genera intent.md y spec.md [def: opus]
-  plan [--agent A] [notas]
-                         Fase 3: Divide spec.md en tareas atómicas [def: gemini]
-  test-gen [--agent A] [notas]
-                         Fase 4: Escribe tests TDD en rojo [def: gemini]
-  build [--agent A] [--all] [flags]
-                         Fase 5A: Implementa siguiente tarea (o --all) [def: gemini]
-  build-pro [--all]      Fase 5B: Implementa o depura tarea compleja con Opus
-  qa [--agent A] [notas] Fase 6: Ejecuta QA funcional y genera qa-report.md [def: gemini]
-  audit [--agent A]      Fase 7: Audita git diff contra spec.md [def: opus]
-  worktree <list|add|remove> [args]
-                         Gestiona git worktrees aislados por ticket/feature
-  status                 Muestra artefactos existentes y progreso de plan.md
-  ui                     Arranca la interfaz web local (puerto 4321) y la abre
-                         en tu navegador
-  help                   Muestra este menú de ayuda
+Flujo Express (3 pasos recomendados):
+  spec-plan [--agent A] "<desc>"  Paso 1: Genera spec.md + plan.md en 1 pasada [${cfg.phaseAgents.spec}]
+  build [--agent A] [--all]       Paso 2: Valida handoff e implementa [${cfg.phaseAgents.build}]
+  verify                          Gate determinista (build/tests en código puro, 0 tokens)
+  audit [--agent A]               Paso 3: Cross-review read-only de git diff [${cfg.phaseAgents.audit}]
+  autopilot [--max-rounds N]      Encadena Plan -> Build -> Verify (max 2 fixes) -> Audit
 
-Opciones globales:
-  --agent <motor>        gemini (Neon/AI Pro), sonnet u opus
-  --effort <nivel>       Nivel de razonamiento: low, medium, high, max`);
+Flujo completo / utilidades:
+  init [--force]                  Inicializa docs/factory/, .claude/settings.json, CLAUDE.md, GEMINI.md
+  discover [--agent A] "<idea>"   Opcional: Office Hours (preguntas + intent.md) [${cfg.phaseAgents.discover}]
+  spec [--agent A] "<desc>"       Genera intent.md y spec.md [${cfg.phaseAgents.spec}]
+  plan [--agent A] [notas]        Divide spec.md en tareas atómicas [${cfg.phaseAgents.plan}]
+  test-gen [--agent A] [notas]    Escribe tests TDD en rojo [${cfg.phaseAgents['test-gen']}]
+  build-pro [--all]               Build complejo con Opus
+  qa [--agent A] [notas]          QA funcional en qa-report.md [${cfg.phaseAgents.qa}]
+  preset [pattern-a|pattern-b|full-gemini|claude-heavy]
+                                  Muestra o cambia el patrón predefinido activo
+  worktree <list|add|remove>      Gestiona git worktrees aislados
+  status                          Estado de artefactos y progreso de plan.md
+  ui                              Arranca la interfaz web local (puerto 4321)
+  help                            Muestra esta ayuda`);
 }
 
 function normalizeEffort(raw) {
@@ -174,7 +261,7 @@ function resolveSpawnSpec(cmd, args) {
   return { cmd, args, shell: true };
 }
 
-function runInteractiveOrPipe(cmd, args, stdinText = null) {
+function runInteractiveOrPipe(cmd, args, stdinText = null, options = {}) {
   const spec = resolveSpawnSpec(cmd, args);
   const res = spawnSync(spec.cmd, spec.args, {
     env: SANITIZED_ENV,
@@ -186,11 +273,15 @@ function runInteractiveOrPipe(cmd, args, stdinText = null) {
   });
   if (res.error) {
     console.error(`Error ejecutando ${cmd}: ${res.error.message}`);
+    if (options.returnStatus) return 1;
     process.exit(1);
   }
-  if (typeof res.status === 'number' && res.status !== 0) {
-    process.exit(res.status);
+  const code = typeof res.status === 'number' ? res.status : 0;
+  if (options.returnStatus) return code;
+  if (code !== 0) {
+    process.exit(code);
   }
+  return 0;
 }
 
 function requirePrompt(name) {
@@ -506,11 +597,200 @@ function invokeGeminiPhase(promptName, userText) {
   invokeGeminiPrint('accept-edits', full);
 }
 
-function runBuildPhase(defaultAgent, args) {
+function validateSpecHandoff(force = false) {
   if (!fs.existsSync('docs/factory/spec.md')) {
-    console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
+    console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec-plan "<descripción>"');
     process.exit(1);
   }
+  if (force) return;
+  const spec = fs.readFileSync('docs/factory/spec.md', 'utf8');
+  const trimmed = spec.trim();
+  if (!trimmed || (trimmed.includes('<!-- Flujo de datos') && trimmed.length < 350)) {
+    console.error('[Handoff bloqueado] docs/factory/spec.md aún tiene la plantilla vacía. Genera la spec antes de gastar tokens en Build (o usa --force).');
+    process.exit(1);
+  }
+  const hasOpenQuestions = /^##\s*(Preguntas Cr[ií]ticas Abiertas|Open Questions)/im.test(spec);
+  if (hasOpenQuestions) {
+    console.error('[Handoff bloqueado] docs/factory/spec.md contiene preguntas abiertas sin resolver. Responde/elimina esa sección antes de Build (o usa --force).');
+    process.exit(1);
+  }
+}
+
+function detectVerifyCommand(cwd = process.cwd()) {
+  const pkgPath = path.join(cwd, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const scripts = (pkg && pkg.scripts) || {};
+      if (scripts.build && scripts.test && !String(scripts.test).includes('no test specified')) {
+        return { cmd: 'npm', args: ['run', 'build'], label: 'npm run build' };
+      }
+      if (scripts.build) return { cmd: 'npm', args: ['run', 'build'], label: 'npm run build' };
+      if (scripts.test && !String(scripts.test).includes('no test specified')) {
+        return { cmd: 'npm', args: ['test'], label: 'npm test' };
+      }
+    } catch {
+      // Fall through
+    }
+  }
+  if (fs.existsSync(path.join(cwd, 'Cargo.toml'))) return { cmd: 'cargo', args: ['test'], label: 'cargo test' };
+  if (fs.existsSync(path.join(cwd, 'go.mod'))) return { cmd: 'go', args: ['test', './...'], label: 'go test ./...' };
+  if (fs.existsSync(path.join(cwd, 'pyproject.toml')) || fs.existsSync(path.join(cwd, 'pytest.ini'))) {
+    return { cmd: 'pytest', args: [], label: 'pytest' };
+  }
+  return null;
+}
+
+function runVerifyGate() {
+  const detected = detectVerifyCommand(process.cwd());
+  if (!detected) {
+    console.log('[Verify Gate] No se detectó comando automático de build/test en este repo (omitido).');
+    return { ok: true, skipped: true, output: '' };
+  }
+  console.log(`\n[Verify Gate] Ejecutando verificación determinista: ${detected.label} ...`);
+  const spec = resolveSpawnSpec(detected.cmd, detected.args);
+  const t0 = Date.now();
+  const res = spawnSync(spec.cmd, spec.args, {
+    env: SANITIZED_ENV,
+    shell: spec.shell,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+  if (combined) console.log(combined);
+  const code = typeof res.status === 'number' ? res.status : 1;
+  appendRunLog({
+    phase: 'verify',
+    agent: 'deterministic',
+    effort: '-',
+    durationSec: Number(((Date.now() - t0) / 1000).toFixed(1)),
+    exitCode: code,
+  });
+  if (code === 0) {
+    console.log(`[Verify Gate] OK (${detected.label})`);
+    return { ok: true, skipped: false, output: combined };
+  }
+  console.error(`[Verify Gate] FALLO con código ${code} (${detected.label})`);
+  return { ok: false, skipped: false, output: combined.slice(-4000) };
+}
+
+function cmdPreset(args) {
+  const cfg = loadFactoryConfig();
+  const target = args[0];
+  if (!target) {
+    console.log(`Patrón activo: ${cfg.preset}\n`);
+    for (const p of Object.values(FACTORY_PRESETS)) {
+      const mark = p.id === cfg.preset ? '*' : ' ';
+      console.log(`  ${mark} ${p.id.padEnd(14)} ${p.name} (Spec: ${p.phaseAgents.spec}, Build: ${p.phaseAgents.build}, Audit: ${p.phaseAgents.audit})`);
+    }
+    return;
+  }
+  if (!FACTORY_PRESETS[target]) {
+    console.error(`Error: Patrón desconocido '${target}'. Usa: ${Object.keys(FACTORY_PRESETS).join(', ')}`);
+    process.exit(1);
+  }
+  const chosen = FACTORY_PRESETS[target];
+  saveFactoryConfig({
+    ...cfg,
+    preset: chosen.id,
+    phaseAgents: { ...chosen.phaseAgents },
+    phaseEfforts: { ...chosen.phaseEfforts },
+  });
+  console.log(`Patrón actualizado a '${chosen.id}' (${chosen.name}).`);
+}
+
+function runTrackedPhase(phase, agent, fn) {
+  const prevEffort = EFFORT;
+  if (!EFFORT) EFFORT = getConfiguredEffort(phase);
+  const t0 = Date.now();
+  let code = 0;
+  try {
+    const ret = fn();
+    if (typeof ret === 'number') code = ret;
+  } catch (err) {
+    code = 1;
+    appendRunLog({
+      phase,
+      agent,
+      effort: EFFORT || 'medium',
+      durationSec: Number(((Date.now() - t0) / 1000).toFixed(1)),
+      exitCode: code,
+    });
+    EFFORT = prevEffort;
+    throw err;
+  }
+  appendRunLog({
+    phase,
+    agent,
+    effort: EFFORT || 'medium',
+    durationSec: Number(((Date.now() - t0) / 1000).toFixed(1)),
+    exitCode: code,
+  });
+  EFFORT = prevEffort;
+  return code;
+}
+
+function cmdAutopilot(args) {
+  let maxRounds = loadFactoryConfig().autopilot?.maxRounds || 2;
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--max-rounds' && i + 1 < args.length) {
+      maxRounds = Math.max(1, Math.min(4, Number(args[i + 1]) || 2));
+      i += 1;
+    }
+  }
+
+  validateSpecHandoff(false);
+
+  const cfg = loadFactoryConfig();
+  const planPath = path.join('docs', 'factory', 'plan.md');
+  const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+  const hasRealTasks = /^\s*[-*]\s*\[\s\]\s+/m.test(planText) && !planText.includes('Triaje y especificación (`factory spec');
+
+  if (!hasRealTasks) {
+    const planAgent = cfg.phaseAgents.plan || 'gemini';
+    console.log(`\n=== [Autopilot 1/3] Plan Atómico (${planAgent}) ===`);
+    runTrackedPhase('plan', planAgent, () => {
+      if (planAgent === 'gemini') invokeGeminiPhase('plan-atomic.md', '');
+      else invokeClaudePhase(planAgent, 'plan-atomic.md', 'Lee docs/factory/spec.md y genera docs/factory/plan.md en tareas atómicas.');
+    });
+  }
+
+  const buildAgent = cfg.phaseAgents.build || 'gemini';
+  console.log(`\n=== [Autopilot 2/3] Build --all (${buildAgent}) ===`);
+  runTrackedPhase('build', buildAgent, () => {
+    runBuildPhase(buildAgent, ['--all', '--force']);
+  });
+
+  // Deterministic Verification Gate with hard cap against infinite fix loops (Slide 05 & 06)
+  let verify = runVerifyGate();
+  let round = 1;
+  while (!verify.ok && round <= maxRounds) {
+    console.log(`\n=== [Autopilot Fix Ronda ${round}/${maxRounds}] (${buildAgent}) ===`);
+    const fixNote = `El gate determinista de build/tests falló. Corrige únicamente estos errores sin alterar la spec:\n\n${verify.output}`;
+    runTrackedPhase('build-fix', buildAgent, () => {
+      runBuildPhase(buildAgent, ['--all', '--force', fixNote]);
+    });
+    verify = runVerifyGate();
+    round += 1;
+  }
+
+  if (!verify.ok) {
+    console.error(`\n[Autopilot DETENIDO] El gate de build/tests siguió fallando tras ${maxRounds} rondas. Escalando a revisión humana sin gastar cuota en Audit.`);
+    process.exit(1);
+  }
+
+  const auditAgent = cfg.phaseAgents.audit || 'opus';
+  console.log(`\n=== [Autopilot 3/3] Audit independiente (${auditAgent} · solo lectura) ===`);
+  runTrackedPhase('audit', auditAgent, () => {
+    cmdAudit(['--agent', auditAgent]);
+  });
+
+  console.log('\n=== [Autopilot] Completado. Revisa el dictamen y haz merge cuando des tu OK. ===');
+}
+
+function runBuildPhase(defaultAgent, args) {
+  const forceHandoff = args.includes('--force');
+  validateSpecHandoff(forceHandoff);
 
   let agent = defaultAgent;
   let runAll = false;
@@ -519,7 +799,9 @@ function runBuildPhase(defaultAgent, args) {
 
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
-    if (a === '--agent') {
+    if (a === '--force') {
+      continue;
+    } else if (a === '--agent') {
       i += 1;
       if (i >= args.length) {
         console.error('Error: --agent requiere un valor (gemini|sonnet|opus).');
@@ -590,7 +872,7 @@ function runGitCapture(gitArgs, allowExit1 = false) {
 }
 
 function cmdAudit(args) {
-  const { agent, notes } = parsePhaseFlags(args, 'opus');
+  const { agent, notes } = parsePhaseFlags(args, getConfiguredAgent('audit', 'opus'));
   try {
     runGitCapture(['rev-parse', '--is-inside-work-tree']);
   } catch {
@@ -910,30 +1192,40 @@ async function main() {
       cmdInit(rest);
       break;
     case 'discover': {
-      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('discover', 'gemini'));
       if (!notes) {
         console.error('Error: Indica la idea inicial. Ejemplo: factory discover "Sistema de pagos"');
         process.exit(1);
       }
-      if (agent === 'gemini') {
-        invokeGeminiPhase('discover-gemini.md', notes);
-      } else {
-        invokeClaudePhase(agent, 'discover-gemini.md', notes);
-      }
+      runTrackedPhase('discover', agent, () => {
+        if (agent === 'gemini') invokeGeminiPhase('discover-gemini.md', notes);
+        else invokeClaudePhase(agent, 'discover-gemini.md', notes);
+      });
       break;
     }
     case 'spec': {
-      const { agent, notes } = parsePhaseFlags(rest, 'opus');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('spec', 'opus'));
       if (!notes && !fs.existsSync('docs/factory/intent.md')) {
         console.error('Error: Debes indicar una descripción. Ejemplo: factory spec "Añadir login OAuth"');
         process.exit(1);
       }
-      if (agent === 'gemini') {
-        invokeGeminiPhase('triage-gemini.md', notes);
-      } else {
-        const msg = notes || 'Lee docs/factory/intent.md y el repositorio actual para generar docs/factory/spec.md.';
-        invokeClaudePhase(agent, 'triage-gemini.md', msg);
+      runTrackedPhase('spec', agent, () => {
+        if (agent === 'gemini') invokeGeminiPhase('triage-gemini.md', notes);
+        else invokeClaudePhase(agent, 'triage-gemini.md', notes || 'Lee docs/factory/intent.md y genera docs/factory/spec.md.');
+      });
+      break;
+    }
+    case 'spec-plan': {
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('spec', 'opus'));
+      if (!notes && !fs.existsSync('docs/factory/intent.md')) {
+        console.error('Error: Debes indicar una descripción. Ejemplo: factory spec-plan "Añadir filtro por fecha"');
+        process.exit(1);
       }
+      const combinedNote = `${notes || 'Lee docs/factory/intent.md y el repositorio actual.'}\n\nMODO EXPRESS (1 sola pasada): Además de escribir docs/factory/intent.md y docs/factory/spec.md, genera también docs/factory/plan.md con las tareas atómicas "- [ ] Tarea N: ..." listas para ejecutar con factory build. No dejes preguntas abiertas sin resolver en spec.md; toma decisiones razonables y documéntalas.`;
+      runTrackedPhase('spec-plan', agent, () => {
+        if (agent === 'gemini') invokeGeminiPhase('triage-gemini.md', combinedNote);
+        else invokeClaudePhase(agent, 'triage-gemini.md', combinedNote);
+      });
       break;
     }
     case 'plan': {
@@ -941,15 +1233,17 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
-      if (agent === 'gemini') {
-        invokeGeminiPhase('plan-atomic.md', notes);
-      } else {
-        const msg = notes
-          ? `Lee docs/factory/spec.md y genera docs/factory/plan.md siguiendo estrictamente el formato atómico.\n\nNotas adicionales: ${notes}`
-          : 'Lee docs/factory/spec.md y genera docs/factory/plan.md siguiendo estrictamente el formato atómico.';
-        invokeClaudePhase(agent, 'plan-atomic.md', msg);
-      }
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('plan', 'gemini'));
+      runTrackedPhase('plan', agent, () => {
+        if (agent === 'gemini') {
+          invokeGeminiPhase('plan-atomic.md', notes);
+        } else {
+          const msg = notes
+            ? `Lee docs/factory/spec.md y genera docs/factory/plan.md siguiendo estrictamente el formato atómico.\n\nNotas adicionales: ${notes}`
+            : 'Lee docs/factory/spec.md y genera docs/factory/plan.md siguiendo estrictamente el formato atómico.';
+          invokeClaudePhase(agent, 'plan-atomic.md', msg);
+        }
+      });
       break;
     }
     case 'test-gen': {
@@ -957,41 +1251,60 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
-      if (agent === 'gemini') {
-        invokeGeminiPhase('testgen-gemini.md', notes);
-      } else {
-        const msg = notes
-          ? `Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.\n\nNotas adicionales: ${notes}`
-          : 'Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.';
-        invokeClaudePhase(agent, 'testgen-gemini.md', msg);
-      }
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('test-gen', 'gemini'));
+      runTrackedPhase('test-gen', agent, () => {
+        if (agent === 'gemini') {
+          invokeGeminiPhase('testgen-gemini.md', notes);
+        } else {
+          const msg = notes
+            ? `Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.\n\nNotas adicionales: ${notes}`
+            : 'Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.';
+          invokeClaudePhase(agent, 'testgen-gemini.md', msg);
+        }
+      });
       break;
     }
-    case 'build':
-      runBuildPhase('gemini', rest);
+    case 'build': {
+      const defBuild = getConfiguredAgent('build', 'gemini');
+      runTrackedPhase('build', defBuild, () => runBuildPhase(defBuild, rest));
       break;
+    }
     case 'build-pro':
-      runBuildPhase('opus', rest);
+      runTrackedPhase('build-pro', 'opus', () => runBuildPhase('opus', rest));
       break;
+    case 'verify': {
+      const v = runVerifyGate();
+      if (!v.ok) process.exit(1);
+      break;
+    }
     case 'qa': {
       if (!fs.existsSync('docs/factory/spec.md')) {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero las fases previas.');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, 'gemini');
-      if (agent === 'gemini') {
-        invokeGeminiPhase('qa-gemini.md', notes);
-      } else {
-        const msg = notes
-          ? `Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.\n\nNotas adicionales: ${notes}`
-          : 'Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.';
-        invokeClaudePhase(agent, 'qa-gemini.md', msg);
-      }
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('qa', 'gemini'));
+      runTrackedPhase('qa', agent, () => {
+        if (agent === 'gemini') {
+          invokeGeminiPhase('qa-gemini.md', notes);
+        } else {
+          const msg = notes
+            ? `Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.\n\nNotas adicionales: ${notes}`
+            : 'Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.';
+          invokeClaudePhase(agent, 'qa-gemini.md', msg);
+        }
+      });
       break;
     }
-    case 'audit':
-      cmdAudit(rest);
+    case 'audit': {
+      const defAudit = getConfiguredAgent('audit', 'opus');
+      runTrackedPhase('audit', defAudit, () => cmdAudit(rest));
+      break;
+    }
+    case 'autopilot':
+      cmdAutopilot(rest);
+      break;
+    case 'preset':
+      cmdPreset(rest);
       break;
     case 'worktree':
     case 'wt':

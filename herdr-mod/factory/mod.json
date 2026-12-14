@@ -1,0 +1,21 @@
+{
+  "place": "none",
+  "focusable": true,
+  "overlay": { "width": 540, "height": 720 },
+  "palette": [
+    {
+      "title": "AI Software Factory",
+      "command": "mod.open",
+      "args": { "name": "factory" },
+      "group": "Factory",
+      "words": "factory spec build audit autopilot opus gemini neon"
+    },
+    {
+      "title": "AI Software Factory (Anclar al lado)",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "factory" },
+      "group": "Factory",
+      "words": "factory panel dock split"
+    }
+  ]
+}
