@@ -306,7 +306,18 @@ function formatTokenShort(n) {
 
 function summarizeToolTarget(input) {
   if (!input || typeof input !== 'object') return '';
-  const target = input.file_path || input.path || input.command || input.pattern || input.query || '';
+  const target =
+    input.toolSummary ||
+    input.file_path ||
+    input.Path ||
+    input.path ||
+    input.command ||
+    input.CommandLine ||
+    input.pattern ||
+    input.Pattern ||
+    input.query ||
+    input.Query ||
+    '';
   if (!target) return '';
   const s = String(target).replace(/\s+/g, ' ').trim();
   return s.length > 72 ? `${s.slice(0, 72)}…` : s;
@@ -328,6 +339,7 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
 
     let buffer = '';
     let emittedText = false;
+    const seenAgySteps = new Set();
     const usage = {
       inputTokens: 0,
       outputTokens: 0,
@@ -357,14 +369,20 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
             emittedText = true;
             process.stdout.write(su.text_delta);
           } else if (su.step_type && su.step_type !== 'agent_response' && su.step_type !== 'user_input' && su.state === 'ACTIVE') {
-            process.stdout.write(`\n[agy · ${su.step_type}]\n`);
+            const stepKey = `${su.step_index ?? ''}:${su.tool_name || su.step_type}`;
+            if (!seenAgySteps.has(stepKey)) {
+              seenAgySteps.add(stepKey);
+              const toolName = su.tool_name || (su.tool_info && su.tool_info.name) || su.step_type;
+              const detail = summarizeToolTarget(su.tool_info && su.tool_info.parameters);
+              process.stdout.write(`[Tool] ${toolName}${detail ? ` (${detail})` : ''}\n`);
+            }
           }
           if (su.usage && su.state === 'DONE') {
             usage.inputTokens = Math.max(usage.inputTokens, Number(su.usage.input_tokens || 0));
             usage.outputTokens = Math.max(usage.outputTokens, Number(su.usage.output_tokens || 0));
             usage.thinkingTokens = Math.max(usage.thinkingTokens, Number(su.usage.thinking_tokens || 0));
             usage.cacheReadTokens = Math.max(usage.cacheReadTokens, Number(su.usage.cache_read_tokens || 0));
-            usage.totalTokens = Math.max(usage.totalTokens, Number(su.usage.total_tokens || 0));
+            usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + usage.thinkingTokens;
           }
           return;
         }
@@ -379,7 +397,7 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
             usage.outputTokens = Number(r.usage.output_tokens || usage.outputTokens || 0);
             usage.thinkingTokens = Number(r.usage.thinking_tokens || usage.thinkingTokens || 0);
             usage.cacheReadTokens = Number(r.usage.cache_read_tokens || usage.cacheReadTokens || 0);
-            usage.totalTokens = Number(r.usage.total_tokens || (usage.inputTokens + usage.outputTokens));
+            usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + usage.thinkingTokens;
           }
           if (typeof r.num_turns === 'number') usage.turns = r.num_turns;
           return;
@@ -521,7 +539,7 @@ async function invokeClaudePrint(model, promptName, stdinPayload, readOnly = fal
   const args = ['--model', model, '-p', '--output-format', 'stream-json', '--verbose'];
   if (EFFORT) args.push('--effort', EFFORT);
   if (readOnly) {
-    args.push('--allowedTools', 'Read,Glob,Grep');
+    args.push('--allowedTools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write,NotebookEdit');
   } else {
     args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Edit,Write,Bash,Glob,Grep');
   }
