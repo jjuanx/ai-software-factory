@@ -32,8 +32,11 @@ const res = spawnSync(process.execPath, [cliPath, ...cliArgs], {
 const code = typeof res.status === 'number' ? res.status : 1;
 if (code === 0) {
   console.log(`\n=== [Factory] '${phaseLabel}' completado OK (exit 0). El terminal queda abierto. ===\n`);
+} else if (code === 2) {
+  console.error(`\n=== ⚠️  [Factory] '${phaseLabel}' BLOQUEADA — Requiere tu acción / feedback. ===`);
+  console.error(`Revisa el motivo arriba o usa los botones de Reintentar / Responder en el panel [Factory].\n`);
 } else {
-  console.error(`\n=== [Factory] '${phaseLabel}' detenido (exit ${code}). Revisa el mensaje de arriba. ===\n`);
+  console.error(`\n=== ❌ [Factory] '${phaseLabel}' falló (exit ${code}). Revisa el error arriba. ===\n`);
 }
 
 // Hand over to an interactive shell so Herdr keeps the pane/tab open and usable.

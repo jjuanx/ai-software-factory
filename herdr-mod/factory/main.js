@@ -16,6 +16,7 @@ import {
   props,
   closeOverlay,
   notify,
+  playSound,
   checking,
   window as appWindow,
 } from "herdr";
@@ -240,6 +241,8 @@ export default class FactoryMod extends View {
     this.cwdRuns = [];
     this.live = null;
     this.quotaCfg = {};
+    this.lastNotifiedRunId = localStorage.getItem("factory.lastNotifiedRun") || "";
+    this.dismissedRunId = localStorage.getItem("factory.dismissedRun") || "";
     this.loading = false;
     this.refreshInFlight = false;
     this.autoRefresh = localStorage.getItem("factory.autoRefresh") !== "false";
@@ -354,6 +357,39 @@ export default class FactoryMod extends View {
         this.recentRuns = nextRuns;
         this.artifacts = nextArtifacts;
         this.live = nextLive;
+
+        // Native notification + sound when a live run finishes or blocks
+        if (nextLive && !nextLive.active && nextLive.runId && nextLive.runId !== this.lastNotifiedRunId) {
+          this.lastNotifiedRunId = nextLive.runId;
+          localStorage.setItem("factory.lastNotifiedRun", nextLive.runId);
+          const isBlocked = nextLive.status === "blocked" || nextLive.exitCode === 2 || Boolean(nextLive.blocker);
+          const isFailed = !isBlocked && (nextLive.status === "failed" || (typeof nextLive.exitCode === "number" && nextLive.exitCode !== 0));
+          if (isBlocked) {
+            playSound("blocked");
+            notify({
+              title: "⚠️ Factory bloqueada — necesita tu acción",
+              body: nextLive.blocker?.reason || "Revisa el motivo y responde o reintenta desde Factory.",
+              level: "warning",
+              action: { name: "mod.open", args: { name: "factory" } },
+            });
+          } else if (isFailed) {
+            playSound("blocked");
+            notify({
+              title: `✕ Factory detenida (${nextLive.mode || "fase"})`,
+              body: nextLive.blocker?.reason || `Terminó con código ${nextLive.exitCode ?? 1}.`,
+              level: "error",
+              action: { name: "mod.open", args: { name: "factory" } },
+            });
+          } else if (nextLive.status === "done" || nextLive.exitCode === 0) {
+            playSound("done");
+            notify({
+              title: `✓ Factory completada (${nextLive.mode || "fase"})`,
+              body: nextLive.summary || `Listo en ${ctx.name}.`,
+              level: "success",
+              action: { name: "mod.open", args: { name: "factory" } },
+            });
+          }
+        }
         if (changed || !silent || folderChanged) {
           this.loading = false;
           cx.notify();
@@ -690,6 +726,96 @@ export default class FactoryMod extends View {
           .min_h(0)
           .overflow_y_scrollbar()
           .gap(4)
+          // 0. Blocker / Action Required Banner (when blocked or failed)
+          .when(
+            Boolean(
+              this.live &&
+                !this.live.active &&
+                (this.live.status === "blocked" ||
+                  this.live.status === "failed" ||
+                  this.live.blocker ||
+                  (typeof this.live.exitCode === "number" && this.live.exitCode !== 0)) &&
+                this.dismissedRunId !== this.live.runId
+            ),
+            (el) => {
+              const isBlocked = this.live.status === "blocked" || this.live.exitCode === 2 || Boolean(this.live.blocker);
+              const phaseTarget = this.live.blocker?.phase || this.live.mode || "build";
+              const reasonText =
+                this.live.blocker?.reason ||
+                (isBlocked ? "La factoría se detuvo esperando tu intervención." : `La fase '${phaseTarget}' terminó con código ${this.live.exitCode}.`);
+              const detailText = this.live.blocker?.detail || "";
+              return el.child(
+                v_flex()
+                  .mb(6)
+                  .p(10)
+                  .rounded(8)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.blocked)
+                  .gap(6)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .justify_between()
+                      .gap(6)
+                      .child(
+                        div()
+                          .text_size(12)
+                          .font_semibold()
+                          .text_color(t.blocked)
+                          .child(isBlocked ? `⚠️ Bloqueado en ${phaseTarget}` : `✕ Error en ${phaseTarget}`)
+                      )
+                      .child(div().text_size(10).text_color(t.dim).child(ago(this.live.updatedAt)))
+                  )
+                  .child(div().text_size(11.5).font_medium().text_color(t.foreground).whitespace_normal().child(reasonText))
+                  .when(Boolean(detailText && detailText !== reasonText), (d) =>
+                    d.child(div().text_size(10.5).text_color(t.muted).whitespace_normal().child(detailText))
+                  )
+                  .child(
+                    h_flex()
+                      .pt(2)
+                      .gap(6)
+                      .flex_wrap()
+                      .child(
+                        pillBtn(
+                          "blocker-retry",
+                          `↻ Reintentar ${phaseTarget}`,
+                          true,
+                          (_e, cx) => {
+                            this.dismissedRunId = this.live.runId;
+                            localStorage.setItem("factory.dismissedRun", this.live.runId);
+                            this.launchPhase(phaseTarget, cx);
+                          },
+                          t.blocked
+                        )
+                      )
+                      .child(
+                        pillBtn("blocker-reply", "💬 Responder y reanudar", false, (_e, cx) => {
+                          if (!this.promptText.trim()) {
+                            notify({
+                              title: "Escribe tu respuesta arriba",
+                              body: "Indica abajo en el campo de nota qué debe hacer (ej: 'Docker ya está activo' o 'omite la tarea 16') y pulsa de nuevo.",
+                              level: "info",
+                            });
+                            this.input.focus();
+                            return;
+                          }
+                          this.dismissedRunId = this.live.runId;
+                          localStorage.setItem("factory.dismissedRun", this.live.runId);
+                          this.launchPhase(phaseTarget, cx);
+                        })
+                      )
+                      .child(
+                        pillBtn("blocker-dismiss", "Descartar", false, (_e, cx) => {
+                          this.dismissedRunId = this.live.runId;
+                          localStorage.setItem("factory.dismissedRun", this.live.runId);
+                          cx.notify();
+                        })
+                      )
+                  )
+              );
+            }
+          )
           // 1. Preset selector
           .child(sectionTitle("1 · Patrón de modelos"))
           .child(
@@ -845,10 +971,11 @@ export default class FactoryMod extends View {
                       const st = nodeState(node.id);
                       const isRun = st.status === "running";
                       const isDone = st.status === "done";
+                      const isBlocked = st.status === "blocked";
                       const isFail = st.status === "failed";
-                      const icon = isRun ? "●" : isDone ? "✓" : isFail ? "✕" : "○";
-                      const color = isRun ? t.working : isDone ? t.done : isFail ? t.blocked : t.dim;
-                      const bColor = isRun ? t.working : isDone ? t.done : isFail ? t.blocked : t.border;
+                      const icon = isRun ? "●" : isDone ? "✓" : isBlocked ? "⚠" : isFail ? "✕" : "○";
+                      const color = isRun ? t.working : isDone ? t.done : isBlocked || isFail ? t.blocked : t.dim;
+                      const bColor = isRun ? t.working : isDone ? t.done : isBlocked || isFail ? t.blocked : t.border;
                       const sub = isRun
                         ? `${agentBadgeLabel(st.agent)}…`
                         : st.durationSec
@@ -1148,7 +1275,7 @@ export default class FactoryMod extends View {
                               .text_color(r.exitCode === 0 ? t.working : t.blocked)
                               .child(
                                 `${r.usage?.totalTokens ? `${fmtTok(r.usage.totalTokens)} tok${pctPart} · ` : ""}${r.durationSec ?? 0}s · ${
-                                  r.exitCode === 0 ? "OK" : `ERR ${r.exitCode}`
+                                  r.exitCode === 0 ? "OK" : r.blocked || r.exitCode === 2 ? "BLOQ" : `ERR ${r.exitCode}`
                                 }`
                               )
                           );

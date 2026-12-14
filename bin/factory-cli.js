@@ -296,6 +296,7 @@ function requirePrompt(name) {
 }
 
 let LAST_RUN_USAGE = null;
+let LAST_AGENT_TEXT = '';
 
 function formatTokenShort(n) {
   const num = Number(n || 0);
@@ -372,11 +373,14 @@ function liveBegin(mode) {
     mode,
     pid: process.pid,
     active: true,
+    status: 'running',
     startedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     current: null,
     nodes: prevNodes,
     activity: [],
+    blocker: null,
+    summary: '',
     exitCode: null,
   };
   ensureLiveExcluded();
@@ -414,12 +418,13 @@ function liveNodeStart(phase, agent) {
   liveActivity('phase', `${phaseTitle(phase)} con ${agentTitle(agent)}`, true);
 }
 
-function liveNodeEnd(phase, agent, ok, durationSec, usage) {
+function liveNodeEnd(phase, agent, statusOrOk, durationSec, usage) {
   const node = phaseNode(phase);
   if (!LIVE || !node) return;
+  const st = typeof statusOrOk === 'string' ? statusOrOk : statusOrOk ? 'done' : 'failed';
   LIVE.nodes[node] = {
     ...(LIVE.nodes[node] || {}),
-    status: ok ? 'done' : 'failed',
+    status: st,
     phase,
     agent,
     endedAt: new Date().toISOString(),
@@ -427,7 +432,9 @@ function liveNodeEnd(phase, agent, ok, durationSec, usage) {
     usage: usage || null,
   };
   if (LIVE.current && LIVE.current.node === node) LIVE.current = null;
-  liveActivity(ok ? 'ok' : 'error', `${phaseTitle(phase)} ${ok ? 'terminado' : 'falló'} (${formatDuration(durationSec)})`, true);
+  const actKind = st === 'done' ? 'ok' : 'error';
+  const actVerb = st === 'done' ? 'terminado' : st === 'blocked' ? 'bloqueado' : 'falló';
+  liveActivity(actKind, `${phaseTitle(phase)} ${actVerb} (${formatDuration(durationSec)})`, true);
 }
 
 function liveActivity(kind, text, force = false) {
@@ -449,11 +456,85 @@ function liveEnd(code) {
   LIVE.active = false;
   LIVE.exitCode = code;
   LIVE.current = null;
+  if (code === 0 && !LIVE.blocker) LIVE.status = 'done';
+  else if (code === 2 || LIVE.blocker) LIVE.status = 'blocked';
+  else LIVE.status = 'failed';
+
+  const nodeFinal = LIVE.status === 'done' ? 'done' : LIVE.status === 'blocked' ? 'blocked' : 'failed';
   for (const k of Object.keys(LIVE.nodes)) {
-    if (LIVE.nodes[k] && LIVE.nodes[k].status === 'running') LIVE.nodes[k].status = code === 0 ? 'done' : 'failed';
+    if (LIVE.nodes[k] && LIVE.nodes[k].status === 'running') LIVE.nodes[k].status = nodeFinal;
   }
-  liveActivity(code === 0 ? 'ok' : 'error', code === 0 ? 'Factoría terminada' : `Factoría detenida (código ${code})`, true);
+  const msg =
+    LIVE.status === 'done'
+      ? 'Factoría terminada'
+      : LIVE.status === 'blocked'
+      ? `Factoría bloqueada: ${(LIVE.blocker && LIVE.blocker.reason) || 'requiere tu acción'}`
+      : `Factoría detenida (código ${code})`;
+  liveActivity(LIVE.status === 'done' ? 'ok' : 'error', msg, true);
   liveFlush(true);
+}
+
+function summarizeAgentOutput(text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!lines.length) return '';
+  return lines.slice(0, 4).join(' ').slice(0, 320);
+}
+
+function getPlanCounts() {
+  const planPath = path.join('docs', 'factory', 'plan.md');
+  if (!fs.existsSync(planPath)) return { done: 0, pending: 0, total: 0, nextTask: '' };
+  const lines = fs.readFileSync(planPath, 'utf8').split(/\r?\n/);
+  let done = 0;
+  let pending = 0;
+  let nextTask = '';
+  for (const l of lines) {
+    if (/^\s*[-*]\s*\[[xX]\]\s+/.test(l)) done += 1;
+    else if (/^\s*[-*]\s*\[\s\]\s+/.test(l)) {
+      pending += 1;
+      if (!nextTask) nextTask = l.replace(/^\s*[-*]\s*\[\s\]\s+/, '').trim();
+    }
+  }
+  return { done, pending, total: done + pending, nextTask };
+}
+
+function detectPhaseBlocker(phase, agentText) {
+  const text = String(agentText || '');
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  // 1. Explicit blocker line reported by the agent (e.g. "BLOQUEADO — Docker Desktop no está en ejecución")
+  const blockerLine = lines.find((l) =>
+    /(\*\*BLOQUEAD[OA]\*\*|\bBLOQUEAD[OA]\b\s*[:—-]|no está en ejecución|dockerDesktopLinuxEngine|Permission denied|permission check failed|espera tu aprobación|requiere tu aprobación|no pude continuar)/i.test(
+      l
+    )
+  );
+  if (blockerLine) {
+    const cleanReason = blockerLine.replace(/^[#>*\-\s`]+/, '').replace(/\*\*/g, '').trim().slice(0, 200);
+    const idx = lines.indexOf(blockerLine);
+    const detail = lines
+      .slice(Math.max(0, idx), Math.min(lines.length, idx + 4))
+      .join('\n')
+      .replace(/\*\*/g, '')
+      .slice(0, 420);
+    return { phase, reason: cleanReason, detail };
+  }
+
+  // 2. Incomplete plan after build --all / build-fix
+  if (['build', 'build-fix', 'build-pro'].includes(phase)) {
+    const counts = getPlanCounts();
+    if (counts.total > 0 && counts.pending > 0) {
+      const nextHint = counts.nextTask ? ` Siguiente pendiente: ${counts.nextTask}` : '';
+      return {
+        phase,
+        reason: `Quedaron ${counts.pending}/${counts.total} tareas sin completar en plan.md.`,
+        detail: `${summarizeAgentOutput(text)}${nextHint}`.trim().slice(0, 420),
+      };
+    }
+  }
+
+  return null;
 }
 
 function phaseTitle(phase) {
@@ -689,6 +770,8 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
     let buffer = '';
     let emittedText = false;
     let agyTextBuf = '';
+    let collectedText = '';
+    LAST_AGENT_TEXT = '';
     const seenAgySteps = new Set();
     const flushAgyText = () => {
       const s = lastMeaningfulSentence(agyTextBuf);
@@ -723,6 +806,7 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
           if (su.text_delta) {
             emittedText = true;
             agyTextBuf += su.text_delta;
+            collectedText += su.text_delta;
             process.stdout.write(su.text_delta);
           } else if (su.step_type && su.step_type !== 'agent_response' && su.step_type !== 'user_input' && su.state === 'ACTIVE') {
             const stepKey = `${su.step_index ?? ''}:${su.tool_name || su.step_type}`;
@@ -747,11 +831,14 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
         if (obj.event === 'result' && obj.result) {
           const r = obj.result;
           flushAgyText();
-          if (!emittedText && r.response) {
-            emittedText = true;
-            process.stdout.write(String(r.response));
-            const s = lastMeaningfulSentence(r.response);
-            if (s) liveActivity('say', s);
+          if (r.response) {
+            collectedText = String(r.response);
+            if (!emittedText) {
+              emittedText = true;
+              process.stdout.write(collectedText);
+              const s = lastMeaningfulSentence(collectedText);
+              if (s) liveActivity('say', s);
+            }
           }
           if (r.usage) {
             usage.inputTokens = Number(r.usage.input_tokens || usage.inputTokens || 0);
@@ -771,6 +858,7 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
         for (const block of obj.message.content) {
           if (block.type === 'text' && block.text) {
             emittedText = true;
+            collectedText = `${collectedText ? `${collectedText}\n` : ''}${block.text}`;
             process.stdout.write(`\n💬 ${block.text}\n`);
             const s = lastMeaningfulSentence(block.text);
             if (s) liveActivity('say', s);
@@ -788,9 +876,12 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
         return;
       }
       if (obj.type === 'result') {
-        if (!emittedText && obj.result) {
-          emittedText = true;
-          process.stdout.write(`${String(obj.result)}\n`);
+        if (obj.result) {
+          collectedText = String(obj.result);
+          if (!emittedText) {
+            emittedText = true;
+            process.stdout.write(`${collectedText}\n`);
+          }
         }
         if (obj.usage) {
           usage.inputTokens = Number(obj.usage.input_tokens || 0);
@@ -824,6 +915,7 @@ function runStreamingAgent(cmd, args, stdinText, engineKind) {
     child.on('close', (code) => {
       if (buffer.trim()) handleLine(buffer);
       if (emittedText) process.stdout.write('\n');
+      LAST_AGENT_TEXT = collectedText;
       LAST_RUN_USAGE = usage;
       resolve(typeof code === 'number' ? code : 0);
     });
@@ -1284,6 +1376,7 @@ async function runTrackedPhase(phase, agent, fn) {
   const prevEffort = EFFORT;
   if (!EFFORT) EFFORT = getConfiguredEffort(phase);
   LAST_RUN_USAGE = null;
+  LAST_AGENT_TEXT = '';
   const t0 = Date.now();
   let code = 0;
   liveNodeStart(phase, agent);
@@ -1293,7 +1386,11 @@ async function runTrackedPhase(phase, agent, fn) {
   } catch (err) {
     code = 1;
     const failSec = Number(((Date.now() - t0) / 1000).toFixed(1));
-    liveNodeEnd(phase, agent, false, failSec, LAST_RUN_USAGE);
+    if (LIVE) {
+      LIVE.status = 'failed';
+      LIVE.blocker = { phase, agent, reason: err?.message || 'Error inesperado en la ejecución', detail: '', ts: new Date().toISOString() };
+    }
+    liveNodeEnd(phase, agent, 'failed', failSec, LAST_RUN_USAGE);
     appendRunLog({
       phase,
       agent,
@@ -1309,16 +1406,37 @@ async function runTrackedPhase(phase, agent, fn) {
   const u = LAST_RUN_USAGE;
   const engine = engineOf(agent);
   const qp = engine ? quotaPct(engine, u) : { weekly: null, fiveHour: null };
+  const blocker = code === 0 ? detectPhaseBlocker(phase, LAST_AGENT_TEXT) : null;
+  const finalStatus = blocker ? 'blocked' : code === 0 ? 'done' : 'failed';
+  if (blocker) code = 2;
+
+  if (LIVE) {
+    if (blocker) {
+      LIVE.status = 'blocked';
+      LIVE.blocker = { ...blocker, agent, ts: new Date().toISOString() };
+    } else if (code !== 0) {
+      LIVE.status = 'failed';
+      LIVE.blocker = { phase, agent, reason: `La fase ${phaseTitle(phase)} terminó con error (código ${code}).`, detail: summarizeAgentOutput(LAST_AGENT_TEXT), ts: new Date().toISOString() };
+    } else {
+      LIVE.summary = summarizeAgentOutput(LAST_AGENT_TEXT);
+    }
+  }
+
   appendRunLog({
     phase,
     agent,
     effort: EFFORT || 'medium',
     durationSec,
     exitCode: code,
+    blocked: Boolean(blocker),
+    blockerReason: blocker ? blocker.reason : undefined,
     usage: u,
     quota: qp,
   });
-  liveNodeEnd(phase, agent, code === 0, durationSec, u ? { ...u, quota: qp } : null);
+  liveNodeEnd(phase, agent, finalStatus, durationSec, u ? { ...u, quota: qp } : null);
+  if (blocker) {
+    console.error(`\n⚠️  [Factory BLOQUEADA en ${phaseTitle(phase)}] ${blocker.reason}\n`);
+  }
   if (u && (u.totalTokens > 0 || u.inputTokens > 0 || u.outputTokens > 0)) {
     const cachePart = u.cacheReadTokens ? ` (cache: ${formatTokenShort(u.cacheReadTokens)})` : '';
     const thinkPart = u.thinkingTokens ? ` · think: ${formatTokenShort(u.thinkingTokens)}` : '';
@@ -1383,9 +1501,13 @@ async function cmdAutopilot(args) {
 
   const buildAgent = cfg.phaseAgents.build || 'gemini';
   console.log(`\n=== [Autopilot 2/3] Build --all (${buildAgent}) ===`);
-  await runTrackedPhase('build', buildAgent, async () => {
+  const buildCode = await runTrackedPhase('build', buildAgent, async () => {
     await runBuildPhase(buildAgent, ['--all', '--force']);
   });
+  if (buildCode !== 0) {
+    console.error(`\n[Autopilot DETENIDO] Build requiere tu intervención (código ${buildCode}).`);
+    process.exit(buildCode);
+  }
 
   // Deterministic Verification Gate with hard cap against infinite fix loops (Slide 05 & 06)
   let verify = runVerifyGate();
@@ -1916,12 +2038,15 @@ async function main() {
     }
     case 'build': {
       const defBuild = getConfiguredAgent('build', 'gemini');
-      await runTrackedPhase('build', defBuild, async () => runBuildPhase(defBuild, rest));
+      const exitCode = await runTrackedPhase('build', defBuild, async () => runBuildPhase(defBuild, rest));
+      if (exitCode !== 0) process.exit(exitCode);
       break;
     }
-    case 'build-pro':
-      await runTrackedPhase('build-pro', 'opus', async () => runBuildPhase('opus', rest));
+    case 'build-pro': {
+      const exitCode = await runTrackedPhase('build-pro', 'opus', async () => runBuildPhase('opus', rest));
+      if (exitCode !== 0) process.exit(exitCode);
       break;
+    }
     case 'verify': {
       const v = runVerifyGate();
       if (!v.ok) process.exit(1);
