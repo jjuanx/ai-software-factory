@@ -35,6 +35,16 @@
     qa: 'gemini',
     audit: 'opus',
   };
+  const DEFAULT_PHASE_EFFORTS = {
+    discover: 'medium',
+    spec: 'high',
+    plan: 'medium',
+    'test-gen': 'medium',
+    build: 'medium',
+    qa: 'medium',
+    audit: 'high',
+  };
+  const DEFAULT_LAYOUT_WIDTHS = { sidebar: 276, inspector: 436 };
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i;
   const LONG_PASTE_LINE_THRESHOLD = 150;
 
@@ -55,11 +65,30 @@
     }
   }
 
+  function loadSavedOpenTabs() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem('ai-factory:open-tabs') || '[]');
+      return Array.isArray(parsed) ? parsed.filter((p) => typeof p === 'string' && p.trim()) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveOpenTabs(tabs) {
+    try {
+      localStorage.setItem('ai-factory:open-tabs', JSON.stringify(tabs.slice(0, 16)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
   const state = {
     theme: localStorage.getItem('ai-factory:theme') || 'dark',
     activeWorkspace: null,
     workspaces: [],
     basePaths: [],
+    workspaceFilter: '',
+    expandedProjects: new Set(),
     gitInfo: null,
     worktrees: [],
     activeRunsByWorkspace: new Map(),
@@ -73,7 +102,19 @@
     artifactViews: { intent: 'preview', spec: 'preview', qa: 'preview', plan: 'checklist' },
     lastArtifacts: null,
     effort: 'medium',
+    preset: 'pattern-a',
+    presetsCatalog: [],
     phaseAgents: loadSavedPhaseAgents(),
+    phaseEfforts: { ...DEFAULT_PHASE_EFFORTS },
+    projectRoots: [],
+    autopilot: { enabled: false, pauseAfter: ['discover', 'spec'], buildAll: true },
+    autopilotTimerId: null,
+    openTabs: loadSavedOpenTabs(),
+    gridOpen: false,
+    gridFilter: 'all',
+    allRunsList: [],
+    unseenDoneWorkspaces: new Set(),
+    settingsDraft: null,
     pendingLongPasteText: null,
     afterBranchCreatedCallback: null,
     afterWorktreeCreatedCallback: null,
@@ -83,6 +124,8 @@
     appShell: document.getElementById('appShell'),
     sidebar: document.getElementById('sidebar'),
     workspaceList: document.getElementById('workspaceList'),
+    workspaceSearch: document.getElementById('workspaceSearch'),
+    workspaceCount: document.getElementById('workspaceCount'),
     activeWsName: document.getElementById('activeWsName'),
     activeWsPath: document.getElementById('activeWsPath'),
     gitBranchBadge: document.getElementById('gitBranchBadge'),
@@ -90,6 +133,19 @@
     btnNewBranch: document.getElementById('btnNewBranch'),
     btnWorktrees: document.getElementById('btnWorktrees'),
     btnWorktreesLabel: document.getElementById('btnWorktreesLabel'),
+    presetQuickSelect: document.getElementById('presetQuickSelect'),
+    btnOpenSettings: document.getElementById('btnOpenSettings'),
+    btnToggleGrid: document.getElementById('btnToggleGrid'),
+    btnTabBarGrid: document.getElementById('btnTabBarGrid'),
+    sessionTabsList: document.getElementById('sessionTabsList'),
+    missionGridView: document.getElementById('missionGridView'),
+    missionGridFilters: document.getElementById('missionGridFilters'),
+    missionGridCards: document.getElementById('missionGridCards'),
+    activeSessionView: document.getElementById('activeSessionView'),
+    btnAutopilotToggle: document.getElementById('btnAutopilotToggle'),
+    btnAutopilotLabel: document.getElementById('btnAutopilotLabel'),
+    splitterLeft: document.getElementById('splitterLeft'),
+    splitterRight: document.getElementById('splitterRight'),
     headerEngineChip: document.getElementById('headerEngineChip'),
     headerEngineIcon: document.getElementById('headerEngineIcon'),
     headerEngineLabel: document.getElementById('headerEngineLabel'),
@@ -154,6 +210,17 @@
     worktreeList: document.getElementById('worktreeList'),
     formNewWorktree: document.getElementById('formNewWorktree'),
     newWorktreeInput: document.getElementById('newWorktreeInput'),
+    modalSettings: document.getElementById('modalSettings'),
+    settingsPresetGrid: document.getElementById('settingsPresetGrid'),
+    settingsPhaseMatrix: document.getElementById('settingsPhaseMatrix'),
+    settingsRootsList: document.getElementById('settingsRootsList'),
+    settingsNewRootInput: document.getElementById('settingsNewRootInput'),
+    btnSettingsPickRoot: document.getElementById('btnSettingsPickRoot'),
+    btnSettingsAddRoot: document.getElementById('btnSettingsAddRoot'),
+    settingsAutopilotEnabled: document.getElementById('settingsAutopilotEnabled'),
+    settingsAutopilotBuildAll: document.getElementById('settingsAutopilotBuildAll'),
+    settingsAutopilotPauses: document.getElementById('settingsAutopilotPauses'),
+    btnSaveSettings: document.getElementById('btnSaveSettings'),
     formOpenFolder: document.getElementById('formOpenFolder'),
     formNewProject: document.getElementById('formNewProject'),
     formNewBranch: document.getElementById('formNewBranch'),
@@ -880,6 +947,23 @@
       });
     }
 
+    const phaseEffort = state.phaseEfforts[currentMode] || state.effort || 'medium';
+    state.effort = phaseEffort;
+    el.effortSegmented.querySelectorAll('.seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.effort === phaseEffort);
+    });
+
+    if (el.presetQuickSelect && state.preset) {
+      el.presetQuickSelect.value = state.preset;
+    }
+
+    if (el.btnAutopilotToggle) {
+      el.btnAutopilotToggle.classList.toggle('is-on', Boolean(state.autopilot && state.autopilot.enabled));
+      if (el.btnAutopilotLabel) {
+        el.btnAutopilotLabel.textContent = state.autopilot && state.autopilot.enabled ? 'Autopilot: ON' : 'Autopilot';
+      }
+    }
+
     syncEngineAccent();
 
     const arts = state.lastArtifacts;
@@ -1057,13 +1141,14 @@
     }
   }
 
-  async function refreshArtifacts() {
+  async function refreshArtifacts(options = {}) {
     if (!state.activeWorkspace) {
       state.gitInfo = null;
       renderGitBranchUI();
       return null;
     }
 
+    const force = Boolean(options && options.force);
     try {
       const [data] = await Promise.all([
         apiJson(`/api/artifacts?workspace=${encodeURIComponent(state.activeWorkspace)}`),
@@ -1073,22 +1158,26 @@
 
       state.lastArtifacts = data;
 
-      if (!state.dirty.intent) {
+      if (force || !state.dirty.intent) {
         el.intentEditor.value = data.intent || '';
         el.intentSaveStatus.textContent = '';
+        state.dirty.intent = false;
         syncArtifactViewMode('intent');
       }
-      if (!state.dirty.spec) {
+      if (force || !state.dirty.spec) {
         el.specEditor.value = data.spec || '';
         el.specSaveStatus.textContent = '';
+        state.dirty.spec = false;
         syncArtifactViewMode('spec');
       }
-      if (!state.dirty.plan) {
+      if (force || !state.dirty.plan) {
         el.planEditor.value = data.plan || '';
+        state.dirty.plan = false;
       }
-      if (!state.dirty.qa) {
+      if (force || !state.dirty.qa) {
         el.qaEditor.value = data.qaReport || '';
         el.qaSaveStatus.textContent = '';
+        state.dirty.qa = false;
         syncArtifactViewMode('qa');
       }
 
@@ -1149,18 +1238,69 @@
   /* ========================
      WORKSPACES
      ======================== */
+  function findWorkspaceEntry(targetPath) {
+    if (!targetPath) return null;
+    for (const ws of state.workspaces) {
+      if (ws.path === targetPath) return { workspace: ws, parent: null };
+      if (Array.isArray(ws.worktrees)) {
+        for (const wt of ws.worktrees) {
+          if (wt.path === targetPath) return { workspace: wt, parent: ws };
+        }
+      }
+    }
+    return null;
+  }
+
   function renderWorkspaces() {
     el.workspaceList.innerHTML = '';
-    if (!state.workspaces.length) {
-      el.workspaceList.innerHTML = '<div class="empty-hint">No se detectaron proyectos aún.</div>';
+    const query = String(state.workspaceFilter || '').trim().toLowerCase();
+
+    const filtered = state.workspaces.filter((ws) => {
+      if (!query) return true;
+      const inMain =
+        (ws.name || '').toLowerCase().includes(query) ||
+        (ws.path || '').toLowerCase().includes(query) ||
+        (ws.branch || '').toLowerCase().includes(query);
+      if (inMain) return true;
+      return (
+        Array.isArray(ws.worktrees) &&
+        ws.worktrees.some(
+          (wt) =>
+            (wt.name || '').toLowerCase().includes(query) ||
+            (wt.branch || '').toLowerCase().includes(query) ||
+            (wt.path || '').toLowerCase().includes(query)
+        )
+      );
+    });
+
+    if (el.workspaceCount) {
+      el.workspaceCount.textContent = query ? `${filtered.length}/${state.workspaces.length}` : String(state.workspaces.length);
+    }
+
+    if (!filtered.length) {
+      el.workspaceList.innerHTML = query
+        ? '<div class="empty-hint">Ningún proyecto coincide con el filtro.</div>'
+        : '<div class="empty-hint">No se detectaron proyectos Git aún.</div>';
       return;
     }
 
-    for (const ws of state.workspaces) {
+    for (const ws of filtered) {
+      const worktrees = Array.isArray(ws.worktrees) ? ws.worktrees : [];
       const activeRun = state.activeRunsByWorkspace.get(ws.path) || ws.activeRun;
+      const childHasActiveRun = worktrees.some((wt) => Boolean(state.activeRunsByWorkspace.get(wt.path) || wt.activeRun));
+      const childIsActive = worktrees.some((wt) => wt.path === state.activeWorkspace);
+      const isExpanded =
+        worktrees.length > 0 &&
+        (state.expandedProjects.has(ws.path) || childIsActive || childHasActiveRun || Boolean(query));
+
+      const group = document.createElement('div');
+      group.className = 'ws-project-group';
+      group.setAttribute('role', 'listitem');
+
       const btn = document.createElement('button');
-      btn.className = `ws-item ${ws.path === state.activeWorkspace ? 'active' : ''}`;
-      btn.setAttribute('role', 'listitem');
+      btn.type = 'button';
+      btn.className = `ws-item ${ws.path === state.activeWorkspace ? 'active' : ''} ${activeRun || childHasActiveRun ? 'has-running' : ''}`;
+      btn.title = `${ws.name}${ws.branch ? ` (${ws.branch})` : ''}\n${ws.path}${worktrees.length ? `\n${worktrees.length} worktree(s)` : ''}`;
       btn.innerHTML = `
         <div class="ws-item-top">
           <div class="ws-name-wrap">
@@ -1168,26 +1308,87 @@
             <span class="ws-name">${escapeHtml(ws.name)}</span>
           </div>
           <span class="ws-badges">
-            ${activeRun ? `<span class="badge running" title="Agente activo en segundo plano (${escapeHtml(activeRun.mode)} · ${escapeHtml(activeRun.agent)})"><span class="badge-pulse-dot"></span>${escapeHtml(activeRun.mode)}</span>` : ''}
-            ${ws.isWorktree ? '<span class="badge worktree">wt</span>' : ''}
+            ${activeRun ? `<span class="badge running" title="Agente activo (${escapeHtml(activeRun.mode)} · ${escapeHtml(activeRun.agent)})"><span class="badge-pulse-dot"></span>${escapeHtml(activeRun.mode)}</span>` : ''}
+            ${!activeRun && childHasActiveRun ? '<span class="badge running" title="Agente activo en un worktree"><span class="badge-pulse-dot"></span>wt</span>' : ''}
+            ${worktrees.length > 0 ? `<span class="ws-wt-toggle" data-wt-toggle title="Mostrar/ocultar ${worktrees.length} worktree(s)">${isExpanded ? '▾' : '▸'} ${worktrees.length} wt</span>` : ''}
             ${ws.initialized ? '<span class="badge factory">factory</span>' : ''}
-            ${ws.isGit && !ws.isWorktree ? '<span class="badge">git</span>' : ''}
+            ${ws.isGit && worktrees.length === 0 ? '<span class="badge">git</span>' : ''}
           </span>
         </div>
-        <div class="ws-path">${escapeHtml(ws.path)}</div>
+        <div class="ws-path">${escapeHtml(ws.branch ? `${ws.branch} · ${ws.path}` : ws.path)}</div>
       `;
+
+      const toggleEl = btn.querySelector('[data-wt-toggle]');
+      if (toggleEl) {
+        toggleEl.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (state.expandedProjects.has(ws.path)) {
+            state.expandedProjects.delete(ws.path);
+          } else {
+            state.expandedProjects.add(ws.path);
+          }
+          renderWorkspaces();
+        });
+      }
+
       btn.addEventListener('click', () => selectWorkspace(ws.path));
-      el.workspaceList.appendChild(btn);
+      group.appendChild(btn);
+
+      if (isExpanded && worktrees.length > 0) {
+        const visibleWorktrees = query
+          ? worktrees.filter(
+              (wt) =>
+                (wt.name || '').toLowerCase().includes(query) ||
+                (wt.branch || '').toLowerCase().includes(query) ||
+                (wt.path || '').toLowerCase().includes(query) ||
+                (ws.name || '').toLowerCase().includes(query)
+            )
+          : worktrees;
+        const list = document.createElement('div');
+        list.className = 'ws-worktree-children';
+        for (const wt of visibleWorktrees) {
+          const wtRun = state.activeRunsByWorkspace.get(wt.path) || wt.activeRun;
+          const wtBtn = document.createElement('button');
+          wtBtn.type = 'button';
+          wtBtn.className = `ws-wt-item ${wt.path === state.activeWorkspace ? 'active' : ''}`;
+          wtBtn.title = wt.path;
+          wtBtn.innerHTML = `
+            <span class="ws-wt-name">
+              <svg width="12" height="12" aria-hidden="true"><use href="#icon-git-branch"></use></svg>
+              <span>${escapeHtml(wt.branch || wt.name)}</span>
+            </span>
+            <span class="ws-badges">
+              ${wtRun ? `<span class="badge running"><span class="badge-pulse-dot"></span>${escapeHtml(wtRun.mode)}</span>` : ''}
+            </span>
+          `;
+          wtBtn.addEventListener('click', () => selectWorkspace(wt.path));
+          list.appendChild(wtBtn);
+        }
+        group.appendChild(list);
+      }
+
+      el.workspaceList.appendChild(group);
     }
+    renderSessionTabs();
+    if (state.gridOpen) renderMissionGrid();
   }
 
   async function refreshRunsStatus() {
     try {
       const data = await apiJson('/api/runs');
+      const prevRunning = new Set(state.activeRunsByWorkspace.keys());
       const nextMap = new Map();
-      for (const r of data.runs || []) {
+      state.allRunsList = Array.isArray(data.runs) ? data.runs : [];
+      for (const r of state.allRunsList) {
         if (r.status === 'running') {
           nextMap.set(r.workspace, r);
+          ensureOpenTab(r.workspace);
+        }
+      }
+      // Mark background workspaces that just finished while user wasn't looking (Herdr purple "Done" dot)
+      for (const wsPath of prevRunning) {
+        if (!nextMap.has(wsPath) && wsPath !== state.activeWorkspace) {
+          state.unseenDoneWorkspaces.add(wsPath);
         }
       }
       state.activeRunsByWorkspace = nextMap;
@@ -1196,18 +1397,26 @@
       if (nextMap.size > 0 && !state.runsPollTimerId) {
         state.runsPollTimerId = setInterval(() => {
           refreshRunsStatus();
-        }, 3500);
+        }, 2500);
       } else if (nextMap.size === 0 && state.runsPollTimerId) {
         clearInterval(state.runsPollTimerId);
         state.runsPollTimerId = null;
       }
-      return data.runs || [];
+      return state.allRunsList;
     } catch {
       return [];
     }
   }
 
+  function cancelAutopilotCountdown() {
+    if (state.autopilotTimerId) {
+      clearTimeout(state.autopilotTimerId);
+      state.autopilotTimerId = null;
+    }
+  }
+
   function detachActiveStreamViewer() {
+    cancelAutopilotCountdown();
     if (state.abortController) {
       state.abortController.abort();
       state.abortController = null;
@@ -1387,10 +1596,13 @@
   }
 
   function updateHeaderWorkspace() {
-    const active = state.workspaces.find((w) => w.path === state.activeWorkspace);
-    if (active) {
-      el.activeWsName.textContent = active.name;
-      el.activeWsPath.textContent = active.path;
+    const found = findWorkspaceEntry(state.activeWorkspace);
+    if (found && found.parent) {
+      el.activeWsName.textContent = `${found.parent.name} · wt`;
+      el.activeWsPath.textContent = found.workspace.path;
+    } else if (found && found.workspace) {
+      el.activeWsName.textContent = found.workspace.name;
+      el.activeWsPath.textContent = found.workspace.path;
     } else if (state.activeWorkspace) {
       el.activeWsName.textContent = state.activeWorkspace.split(/[\\/]/).pop();
       el.activeWsPath.textContent = state.activeWorkspace;
@@ -1412,17 +1624,20 @@
     }
   }
 
-  async function refreshWorkspaces() {
+  async function refreshWorkspaces(options = {}) {
     const data = await apiJson('/api/workspaces');
     state.activeWorkspace = data.activeWorkspace;
     state.workspaces = data.workspaces || [];
     state.basePaths = data.basePaths || [];
+    if (state.activeWorkspace) ensureOpenTab(state.activeWorkspace);
     await refreshRunsStatus();
     renderBasePathsDatalist();
     updateHeaderWorkspace();
-    renderChatForWorkspace();
+    if (!options.keepActiveChat) {
+      renderChatForWorkspace();
+    }
     if (state.activeWorkspace) {
-      await refreshArtifacts();
+      await refreshArtifacts({ force: Boolean(options.forceArtifacts) });
       reattachWorkspaceRunIfAny(state.activeWorkspace);
     } else {
       renderGitBranchUI();
@@ -1441,6 +1656,9 @@
       });
       state.activeWorkspace = data.workspace.path;
       state.workspaces = data.state.workspaces || [];
+      state.unseenDoneWorkspaces.delete(state.activeWorkspace);
+      ensureOpenTab(state.activeWorkspace);
+      if (state.gridOpen) setMissionGridOpen(false);
       state.pendingAttachments = [];
       state.dirty = { intent: false, spec: false, plan: false, qa: false };
       renderPendingAttachments();
@@ -1557,8 +1775,11 @@
       return;
     }
     const mode = el.modeSelect.value;
-    const prompt = el.promptInput.value.trim();
-    const buildAll = Boolean(el.buildAllCheck && el.buildAllCheck.checked);
+    const prompt = options.fromAutopilot ? '' : el.promptInput.value.trim();
+    const buildAll =
+      typeof options.overrideBuildAll === 'boolean'
+        ? options.overrideBuildAll
+        : Boolean(el.buildAllCheck && el.buildAllCheck.checked);
     const effort = state.effort || 'medium';
     const agent = getActiveAgentForMode(mode);
 
@@ -1751,7 +1972,28 @@
             const nextMode = computeNextAfterSuccess(mode, latestArts);
             el.modeSelect.value = nextMode;
             updatePipelineUI();
-            showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
+
+            if (state.autopilot && state.autopilot.enabled) {
+              const pauses = Array.isArray(state.autopilot.pauseAfter) ? state.autopilot.pauseAfter : [];
+              if (mode === 'audit') {
+                showToast('⚡ Autopilot completado: pipeline finalizado en Audit.', 4000);
+              } else if (pauses.includes(mode)) {
+                showToast(`⚡ Autopilot pausado tras ${MODE_LABELS[mode]} para tu revisión.`, 4200);
+              } else {
+                showToast(`⚡ Autopilot: lanzando ${MODE_LABELS[nextMode]} en 2s…`, 2200);
+                cancelAutopilotCountdown();
+                state.autopilotTimerId = setTimeout(() => {
+                  state.autopilotTimerId = null;
+                  if (state.activeWorkspace !== runWorkspace || !state.autopilot.enabled) return;
+                  runFactoryPhase({
+                    fromAutopilot: true,
+                    overrideBuildAll: nextMode === 'build' ? Boolean(state.autopilot.buildAll) : false,
+                  });
+                }, 1800);
+              }
+            } else {
+              showToast(`Completado. Siguiente paso: ${MODE_LABELS[nextMode]}`);
+            }
           }
         }
       } else {
@@ -1761,6 +2003,7 @@
   }
 
   async function stopRunningPhase() {
+    cancelAutopilotCountdown();
     if (state.currentRunId) {
       try {
         await fetch('/api/run/stop', {
@@ -1785,6 +2028,12 @@
       el.inspector.classList.add('open');
     } else {
       el.appShell.classList.remove('inspector-collapsed');
+      // If Inspector was minimized to vertical rail, expand it cleanly when clicking a tab
+      if (el.inspector.classList.contains('is-compact')) {
+        const cur = loadLayoutWidths();
+        const expanded = applyLayoutWidths({ ...cur, inspector: state.lastExpandedInspectorWidth || DEFAULT_LAYOUT_WIDTHS.inspector });
+        saveLayoutWidths(expanded);
+      }
     }
   }
 
@@ -1932,7 +2181,12 @@
   el.effortSegmented.addEventListener('click', (e) => {
     const btn = e.target.closest('.seg-btn');
     if (!btn) return;
+    const mode = el.modeSelect.value;
     state.effort = btn.dataset.effort;
+    if (mode && state.phaseEfforts[mode] !== undefined) {
+      state.phaseEfforts[mode] = btn.dataset.effort;
+      persistQuickConfig({ phaseEfforts: state.phaseEfforts });
+    }
     el.effortSegmented.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
   });
 
@@ -1943,9 +2197,611 @@
     if (MULTI_ENGINE_MODES.has(mode)) {
       state.phaseAgents[mode] = btn.dataset.agent;
       savePhaseAgents(state.phaseAgents);
+      state.preset = detectMatchingPreset(state.phaseAgents);
+      persistQuickConfig({ preset: state.preset, phaseAgents: state.phaseAgents });
     }
     updatePipelineUI();
   });
+
+  /* ========================
+     PATTERN PRESETS, SETTINGS MODAL & RESIZABLE SPLITTERS
+     ======================== */
+  function detectMatchingPreset(phaseAgentsMap) {
+    for (const preset of state.presetsCatalog || []) {
+      const target = preset.phaseAgents || {};
+      const keys = Object.keys(target);
+      if (keys.length > 0 && keys.every((k) => phaseAgentsMap[k] === target[k])) {
+        return preset.id;
+      }
+    }
+    return 'custom';
+  }
+
+  async function persistQuickConfig(partial) {
+    try {
+      const res = await apiJson('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(partial),
+      });
+      if (res.config) {
+        applyServerConfig(res.config, res.presets);
+      }
+    } catch {
+      // Keep local state even if background save fails
+    }
+  }
+
+  function applyServerConfig(config, presets) {
+    if (Array.isArray(presets) && presets.length > 0) {
+      state.presetsCatalog = presets;
+    }
+    if (!config) return;
+    state.preset = config.preset || 'pattern-a';
+    if (config.phaseAgents) {
+      state.phaseAgents = { ...DEFAULT_PHASE_AGENTS, ...config.phaseAgents };
+      savePhaseAgents(state.phaseAgents);
+    }
+    if (config.phaseEfforts) {
+      state.phaseEfforts = { ...DEFAULT_PHASE_EFFORTS, ...config.phaseEfforts };
+    }
+    if (Array.isArray(config.projectRoots)) {
+      state.projectRoots = [...config.projectRoots];
+    }
+    if (config.autopilot && typeof config.autopilot === 'object') {
+      state.autopilot = {
+        enabled: Boolean(config.autopilot.enabled),
+        pauseAfter: Array.isArray(config.autopilot.pauseAfter) ? [...config.autopilot.pauseAfter] : ['discover', 'spec'],
+        buildAll: config.autopilot.buildAll !== false,
+      };
+    }
+    updatePipelineUI();
+  }
+
+  async function loadServerConfig() {
+    try {
+      const data = await apiJson('/api/config');
+      applyServerConfig(data.config, data.presets);
+    } catch {
+      // Fall back to local defaults
+    }
+  }
+
+  if (el.presetQuickSelect) {
+    el.presetQuickSelect.addEventListener('change', async () => {
+      const chosen = el.presetQuickSelect.value;
+      if (chosen === 'custom') {
+        openSettingsModal();
+        return;
+      }
+      try {
+        const res = await apiJson('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preset: chosen }),
+        });
+        applyServerConfig(res.config, res.presets);
+        const found = (res.presets || []).find((p) => p.id === chosen);
+        showToast(`Patrón activo: ${found ? found.name : chosen}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  function renderSettingsModalContent() {
+    const draft = state.settingsDraft;
+    if (!draft) return;
+
+    // 1. Preset cards
+    el.settingsPresetGrid.innerHTML = '';
+    for (const p of state.presetsCatalog) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = `preset-card ${draft.preset === p.id ? 'active' : ''}`;
+      const specA = (AGENT_META[p.phaseAgents.spec] || AGENT_META.opus).short;
+      const buildA = (AGENT_META[p.phaseAgents.build] || AGENT_META.gemini).short;
+      const auditA = (AGENT_META[p.phaseAgents.audit] || AGENT_META.opus).short;
+      card.innerHTML = `
+        <div class="preset-card-top">
+          <span class="preset-card-name">${escapeHtml(p.name)}</span>
+          <span class="badge ${p.id === 'pattern-a' ? 'factory' : ''}">${escapeHtml(p.badge || '')}</span>
+        </div>
+        <div class="preset-card-desc">${escapeHtml(p.description)}</div>
+        <div class="preset-card-summary">
+          <span class="badge">Spec: ${escapeHtml(specA)}</span>
+          <span class="badge">Build: ${escapeHtml(buildA)}</span>
+          <span class="badge">Audit: ${escapeHtml(auditA)}</span>
+        </div>
+      `;
+      card.addEventListener('click', () => {
+        draft.preset = p.id;
+        draft.phaseAgents = { ...p.phaseAgents };
+        draft.phaseEfforts = { ...p.phaseEfforts };
+        renderSettingsModalContent();
+      });
+      el.settingsPresetGrid.appendChild(card);
+    }
+
+    // 2. 7-phase matrix
+    el.settingsPhaseMatrix.innerHTML = '';
+    for (const mode of PIPELINE_ORDER) {
+      const row = document.createElement('div');
+      row.className = 'phase-matrix-row';
+      const curAgent = draft.phaseAgents[mode] || 'gemini';
+      const curEffort = draft.phaseEfforts[mode] || 'medium';
+      row.innerHTML = `
+        <span class="phase-matrix-label">${escapeHtml(MODE_LABELS[mode] || mode)}</span>
+        <select class="phase-matrix-select" data-matrix-agent="${mode}">
+          <option value="gemini" ${curAgent === 'gemini' ? 'selected' : ''}>Gemini Pro (Neon / agy)</option>
+          <option value="sonnet" ${curAgent === 'sonnet' ? 'selected' : ''}>Claude Sonnet</option>
+          <option value="opus" ${curAgent === 'opus' ? 'selected' : ''}>Claude Opus</option>
+        </select>
+        <select class="phase-matrix-select" data-matrix-effort="${mode}">
+          <option value="low" ${curEffort === 'low' ? 'selected' : ''}>Bajo</option>
+          <option value="medium" ${curEffort === 'medium' ? 'selected' : ''}>Medio</option>
+          <option value="high" ${curEffort === 'high' ? 'selected' : ''}>Alto</option>
+          <option value="max" ${curEffort === 'max' ? 'selected' : ''}>Máximo</option>
+        </select>
+      `;
+      row.querySelector('[data-matrix-agent]').addEventListener('change', (e) => {
+        draft.phaseAgents[mode] = e.target.value;
+        draft.preset = detectMatchingPreset(draft.phaseAgents);
+        renderSettingsModalContent();
+      });
+      row.querySelector('[data-matrix-effort]').addEventListener('change', (e) => {
+        draft.phaseEfforts[mode] = e.target.value;
+      });
+      el.settingsPhaseMatrix.appendChild(row);
+    }
+
+    // 3. Project roots
+    el.settingsRootsList.innerHTML = '';
+    if (!draft.projectRoots.length) {
+      el.settingsRootsList.innerHTML = '<span class="field-hint" style="margin:0">Usando rutas automáticas por defecto (C:\\PROYECTOS, ~/Projects, etc.).</span>';
+    } else {
+      draft.projectRoots.forEach((rootPath, idx) => {
+        const chip = document.createElement('span');
+        chip.className = 'root-chip';
+        chip.innerHTML = `<span>${escapeHtml(rootPath)}</span><button type="button" title="Quitar carpeta" aria-label="Quitar ${escapeHtml(rootPath)}">&times;</button>`;
+        chip.querySelector('button').addEventListener('click', () => {
+          draft.projectRoots.splice(idx, 1);
+          renderSettingsModalContent();
+        });
+        el.settingsRootsList.appendChild(chip);
+      });
+    }
+
+    // 4. Autopilot settings
+    if (el.settingsAutopilotEnabled && draft.autopilot) {
+      el.settingsAutopilotEnabled.checked = Boolean(draft.autopilot.enabled);
+    }
+    if (el.settingsAutopilotBuildAll && draft.autopilot) {
+      el.settingsAutopilotBuildAll.checked = Boolean(draft.autopilot.buildAll);
+    }
+    if (el.settingsAutopilotPauses && draft.autopilot) {
+      el.settingsAutopilotPauses.innerHTML = '';
+      for (const phase of PIPELINE_ORDER.slice(0, -1)) {
+        const label = document.createElement('label');
+        label.className = 'autopilot-pause-chip';
+        const checked = draft.autopilot.pauseAfter.includes(phase);
+        label.innerHTML = `<input type="checkbox" ${checked ? 'checked' : ''} /><span>${escapeHtml(MODE_LABELS[phase])}</span>`;
+        label.querySelector('input').addEventListener('change', (e) => {
+          const set = new Set(draft.autopilot.pauseAfter);
+          if (e.target.checked) set.add(phase);
+          else set.delete(phase);
+          draft.autopilot.pauseAfter = Array.from(set);
+        });
+        el.settingsAutopilotPauses.appendChild(label);
+      }
+    }
+  }
+
+  async function openSettingsModal() {
+    if (!state.presetsCatalog.length) {
+      await loadServerConfig();
+    }
+    state.settingsDraft = {
+      preset: state.preset,
+      phaseAgents: { ...state.phaseAgents },
+      phaseEfforts: { ...state.phaseEfforts },
+      projectRoots: [...state.projectRoots],
+      autopilot: {
+        enabled: Boolean(state.autopilot.enabled),
+        pauseAfter: [...(state.autopilot.pauseAfter || [])],
+        buildAll: Boolean(state.autopilot.buildAll),
+      },
+    };
+    renderSettingsModalContent();
+    el.modalSettings.classList.remove('hidden');
+  }
+
+  if (el.settingsAutopilotEnabled) {
+    el.settingsAutopilotEnabled.addEventListener('change', () => {
+      if (state.settingsDraft && state.settingsDraft.autopilot) {
+        state.settingsDraft.autopilot.enabled = el.settingsAutopilotEnabled.checked;
+      }
+    });
+  }
+
+  if (el.settingsAutopilotBuildAll) {
+    el.settingsAutopilotBuildAll.addEventListener('change', () => {
+      if (state.settingsDraft && state.settingsDraft.autopilot) {
+        state.settingsDraft.autopilot.buildAll = el.settingsAutopilotBuildAll.checked;
+      }
+    });
+  }
+
+  if (el.btnAutopilotToggle) {
+    el.btnAutopilotToggle.addEventListener('click', async () => {
+      const nextEnabled = !state.autopilot.enabled;
+      if (!nextEnabled) cancelAutopilotCountdown();
+      state.autopilot.enabled = nextEnabled;
+      updatePipelineUI();
+      await persistQuickConfig({ autopilot: state.autopilot });
+      showToast(
+        nextEnabled
+          ? `⚡ Autopilot activado (pausa tras: ${(state.autopilot.pauseAfter || []).join(', ') || 'ninguna'})`
+          : 'Autopilot desactivado.'
+      );
+    });
+  }
+
+  /* ========================
+     HERDR-STYLE SESSION TABS & MISSION CONTROL GRID (Ctrl+G)
+     ======================== */
+  function ensureOpenTab(workspacePath) {
+    if (!workspacePath) return;
+    if (!state.openTabs.includes(workspacePath)) {
+      state.openTabs.push(workspacePath);
+      saveOpenTabs(state.openTabs);
+    }
+  }
+
+  function closeOpenTab(workspacePath) {
+    const idx = state.openTabs.indexOf(workspacePath);
+    if (idx === -1) return;
+    state.openTabs.splice(idx, 1);
+    saveOpenTabs(state.openTabs);
+    renderSessionTabs();
+    if (state.gridOpen) renderMissionGrid();
+    if (state.activeWorkspace === workspacePath && state.openTabs.length > 0) {
+      const next = state.openTabs[Math.min(idx, state.openTabs.length - 1)];
+      selectWorkspace(next);
+    }
+  }
+
+  function getLatestRunForWorkspace(workspacePath) {
+    return (state.allRunsList || []).find((r) => r.workspace === workspacePath) || null;
+  }
+
+  function getWorkspaceVitalState(workspacePath) {
+    const activeRun = state.activeRunsByWorkspace.get(workspacePath);
+    if (activeRun) {
+      return { status: 'working', label: `Trabajando · ${activeRun.mode}`, run: activeRun };
+    }
+    const latest = getLatestRunForWorkspace(workspacePath);
+    if (latest && latest.status === 'failed') {
+      return { status: 'failed', label: `Error · ${latest.mode}`, run: latest };
+    }
+    if (state.unseenDoneWorkspaces.has(workspacePath) || (latest && latest.status === 'completed' && workspacePath !== state.activeWorkspace)) {
+      return { status: 'done', label: latest ? `Listo · ${latest.mode}` : 'Listo', run: latest };
+    }
+    return { status: 'idle', label: 'Inactivo', run: latest };
+  }
+
+  function getTabLabelInfo(workspacePath) {
+    const found = findWorkspaceEntry(workspacePath);
+    if (found && found.parent) {
+      return {
+        title: `${found.parent.name} · ${found.workspace.branch || found.workspace.name}`,
+        branch: found.workspace.branch || found.workspace.name,
+        isWorktree: true,
+      };
+    }
+    if (found && found.workspace) {
+      return {
+        title: found.workspace.name,
+        branch: found.workspace.branch || '',
+        isWorktree: false,
+      };
+    }
+    return {
+      title: workspacePath.split(/[\\/]/).pop() || workspacePath,
+      branch: '',
+      isWorktree: false,
+    };
+  }
+
+  function renderSessionTabs() {
+    if (!el.sessionTabsList) return;
+    el.sessionTabsList.innerHTML = '';
+
+    const tabs = [...state.openTabs];
+    if (state.activeWorkspace && !tabs.includes(state.activeWorkspace)) {
+      tabs.unshift(state.activeWorkspace);
+    }
+
+    for (const wsPath of tabs) {
+      const info = getTabLabelInfo(wsPath);
+      const vital = getWorkspaceVitalState(wsPath);
+      const tab = document.createElement('div');
+      tab.className = `session-tab ${!state.gridOpen && wsPath === state.activeWorkspace ? 'active' : ''}`;
+      tab.setAttribute('role', 'tab');
+      tab.title = `${info.title}${info.branch ? ` (${info.branch})` : ''} — ${vital.label}\n${wsPath}`;
+      tab.innerHTML = `
+        <span class="status-dot is-${vital.status}"></span>
+        <span class="session-tab-title">${escapeHtml(info.title)}</span>
+        ${tabs.length > 1 ? '<button type="button" class="session-tab-close" title="Cerrar pestaña" aria-label="Cerrar pestaña">&times;</button>' : ''}
+      `;
+      tab.addEventListener('click', (e) => {
+        if (e.target.closest('.session-tab-close')) return;
+        selectWorkspace(wsPath);
+      });
+      const closeBtn = tab.querySelector('.session-tab-close');
+      if (closeBtn) {
+        closeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closeOpenTab(wsPath);
+        });
+      }
+      el.sessionTabsList.appendChild(tab);
+    }
+  }
+
+  function setMissionGridOpen(open) {
+    state.gridOpen = Boolean(open);
+    el.missionGridView.classList.toggle('hidden', !state.gridOpen);
+    el.activeSessionView.classList.toggle('hidden', state.gridOpen);
+    if (el.btnToggleGrid) el.btnToggleGrid.classList.toggle('is-active', state.gridOpen);
+    if (el.btnTabBarGrid) el.btnTabBarGrid.classList.toggle('is-active', state.gridOpen);
+    renderSessionTabs();
+    if (state.gridOpen) {
+      refreshRunsStatus().then(() => renderMissionGrid());
+    }
+  }
+
+  function renderMissionGrid() {
+    if (!el.missionGridCards) return;
+    const candidateSet = new Set(state.openTabs);
+    if (state.activeWorkspace) candidateSet.add(state.activeWorkspace);
+    for (const r of state.allRunsList || []) {
+      if (r && r.workspace) candidateSet.add(r.workspace);
+    }
+
+    const items = Array.from(candidateSet).map((wsPath) => ({
+      path: wsPath,
+      info: getTabLabelInfo(wsPath),
+      vital: getWorkspaceVitalState(wsPath),
+    }));
+
+    const orderWeight = { working: 0, failed: 1, done: 2, idle: 3 };
+    items.sort((a, b) => (orderWeight[a.vital.status] ?? 9) - (orderWeight[b.vital.status] ?? 9));
+
+    const visible = items.filter((item) => {
+      if (state.gridFilter === 'all') return true;
+      if (state.gridFilter === 'done') return item.vital.status === 'done' || item.vital.status === 'failed';
+      return item.vital.status === state.gridFilter;
+    });
+
+    el.missionGridCards.innerHTML = '';
+    if (!visible.length) {
+      el.missionGridCards.innerHTML = '<div class="empty-hint">No hay sesiones en este estado. Selecciona proyectos en la barra lateral para abrir pestañas.</div>';
+      return;
+    }
+
+    for (const item of visible) {
+      const { path: wsPath, info, vital } = item;
+      const run = vital.run;
+      const agentMeta = run && AGENT_META[run.agent] ? AGENT_META[run.agent] : null;
+      const history = loadChatHistory(wsPath);
+      const lastMsg = history.length ? history[history.length - 1] : null;
+      const preview =
+        (run && run.previewTail) ||
+        (lastMsg && (lastMsg.content || lastMsg.logs) ? String(lastMsg.content || lastMsg.logs).trim().slice(-280) : '') ||
+        'Sin actividad reciente en esta sesión.';
+
+      const card = document.createElement('article');
+      card.className = `mg-card is-${vital.status}`;
+      card.innerHTML = `
+        <div class="mg-card-top">
+          <div class="mg-card-title-wrap">
+            <div class="mg-card-title">${escapeHtml(info.title)}</div>
+            <div class="mg-card-branch">${escapeHtml(info.branch || wsPath)}</div>
+          </div>
+          <span class="mg-status-pill is-${vital.status}">
+            <span class="status-dot is-${vital.status}"></span>
+            <span>${escapeHtml(vital.label)}</span>
+          </span>
+        </div>
+        <div class="mg-card-meta">
+          ${info.isWorktree ? '<span class="badge worktree">worktree</span>' : '<span class="badge">proyecto</span>'}
+          ${agentMeta ? `<span class="badge">${escapeHtml(agentMeta.short)}</span>` : ''}
+          ${run && run.effort ? `<span class="badge">${escapeHtml(EFFORT_LABELS[run.effort] || run.effort)}</span>` : ''}
+        </div>
+        <pre class="mg-card-preview">${escapeHtml(preview)}</pre>
+        <div class="mg-card-footer">
+          <span class="mg-card-branch" title="${escapeHtml(wsPath)}">${escapeHtml(wsPath)}</span>
+          <div class="mg-card-actions">
+            ${vital.status === 'working' && run ? '<button type="button" class="btn btn-danger btn-xs" data-mg-stop>Detener</button>' : ''}
+            <button type="button" class="btn btn-secondary btn-xs" data-mg-open>Abrir</button>
+          </div>
+        </div>
+      `;
+
+      card.addEventListener('click', (e) => {
+        if (e.target.closest('[data-mg-stop]')) return;
+        selectWorkspace(wsPath);
+      });
+
+      const stopBtn = card.querySelector('[data-mg-stop]');
+      if (stopBtn && run) {
+        stopBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          stopBtn.disabled = true;
+          await fetch('/api/run/stop', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ runId: run.runId }),
+          }).catch(() => {});
+          showToast(`Deteniendo ${info.title}…`);
+          setTimeout(() => refreshRunsStatus(), 400);
+        });
+      }
+
+      el.missionGridCards.appendChild(card);
+    }
+  }
+
+  if (el.btnToggleGrid) {
+    el.btnToggleGrid.addEventListener('click', () => setMissionGridOpen(!state.gridOpen));
+  }
+  if (el.btnTabBarGrid) {
+    el.btnTabBarGrid.addEventListener('click', () => setMissionGridOpen(!state.gridOpen));
+  }
+  if (el.missionGridFilters) {
+    el.missionGridFilters.addEventListener('click', (e) => {
+      const btn = e.target.closest('.mg-filter-btn');
+      if (!btn) return;
+      state.gridFilter = btn.dataset.mgFilter || 'all';
+      el.missionGridFilters.querySelectorAll('.mg-filter-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      renderMissionGrid();
+    });
+  }
+
+  if (el.btnOpenSettings) {
+    el.btnOpenSettings.addEventListener('click', openSettingsModal);
+  }
+
+  if (el.btnSettingsPickRoot) {
+    el.btnSettingsPickRoot.addEventListener('click', () => {
+      pickFolderIntoInput(el.settingsNewRootInput, el.btnSettingsPickRoot);
+    });
+  }
+
+  if (el.btnSettingsAddRoot) {
+    el.btnSettingsAddRoot.addEventListener('click', () => {
+      const val = el.settingsNewRootInput.value.trim();
+      if (!val || !state.settingsDraft) return;
+      if (!state.settingsDraft.projectRoots.includes(val)) {
+        state.settingsDraft.projectRoots.push(val);
+        renderSettingsModalContent();
+      }
+      el.settingsNewRootInput.value = '';
+    });
+  }
+
+  if (el.btnSaveSettings) {
+    el.btnSaveSettings.addEventListener('click', async () => {
+      if (!state.settingsDraft) return;
+      el.btnSaveSettings.disabled = true;
+      try {
+        const res = await apiJson('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(state.settingsDraft),
+        });
+        applyServerConfig(res.config, res.presets);
+        if (res.state && Array.isArray(res.state.workspaces)) {
+          state.workspaces = res.state.workspaces;
+          state.basePaths = res.state.basePaths || state.basePaths;
+          renderWorkspaces();
+          renderBasePathsDatalist();
+        }
+        el.modalSettings.classList.add('hidden');
+        showToast('Configuración guardada.');
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        el.btnSaveSettings.disabled = false;
+      }
+    });
+  }
+
+  // Draggable Resizable Layout Splitters (Sidebar <-> Main <-> Inspector)
+  function loadLayoutWidths() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('ai-factory:layout-widths') || '{}');
+      return {
+        sidebar: Number(saved.sidebar) || DEFAULT_LAYOUT_WIDTHS.sidebar,
+        inspector: Number(saved.inspector) || DEFAULT_LAYOUT_WIDTHS.inspector,
+      };
+    } catch {
+      return { ...DEFAULT_LAYOUT_WIDTHS };
+    }
+  }
+
+  function applyLayoutWidths(widths) {
+    const sb = Math.min(480, Math.max(62, Math.round(widths.sidebar || DEFAULT_LAYOUT_WIDTHS.sidebar)));
+    const ins = Math.min(780, Math.max(48, Math.round(widths.inspector || DEFAULT_LAYOUT_WIDTHS.inspector)));
+    el.appShell.style.setProperty('--sidebar-width', `${sb}px`);
+    el.appShell.style.setProperty('--inspector-width', `${ins}px`);
+    el.sidebar.classList.toggle('is-compact', sb < 145);
+    el.inspector.classList.toggle('is-compact', ins < 185);
+    if (ins >= 220) {
+      state.lastExpandedInspectorWidth = ins;
+    }
+    return { sidebar: sb, inspector: ins };
+  }
+
+  function saveLayoutWidths(widths) {
+    try {
+      localStorage.setItem('ai-factory:layout-widths', JSON.stringify(widths));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function attachSplitter(splitterEl, side) {
+    if (!splitterEl) return;
+
+    splitterEl.addEventListener('dblclick', () => {
+      const current = loadLayoutWidths();
+      current[side] = DEFAULT_LAYOUT_WIDTHS[side];
+      const clamped = applyLayoutWidths(current);
+      saveLayoutWidths(clamped);
+      showToast(`Ancho de ${side === 'sidebar' ? 'proyectos' : 'artefactos'} restaurado.`);
+    });
+
+    splitterEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      splitterEl.setPointerCapture(e.pointerId);
+      splitterEl.classList.add('is-dragging');
+      document.body.classList.add('is-resizing');
+
+      const startX = e.clientX;
+      const startWidths = loadLayoutWidths();
+      let latest = { ...startWidths };
+
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX;
+        if (side === 'sidebar') {
+          latest.sidebar = startWidths.sidebar + dx;
+        } else {
+          latest.inspector = startWidths.inspector - dx;
+        }
+        latest = applyLayoutWidths(latest);
+      };
+
+      const onUp = () => {
+        splitterEl.classList.remove('is-dragging');
+        document.body.classList.remove('is-resizing');
+        splitterEl.removeEventListener('pointermove', onMove);
+        splitterEl.removeEventListener('pointerup', onUp);
+        splitterEl.removeEventListener('pointercancel', onUp);
+        saveLayoutWidths(latest);
+      };
+
+      splitterEl.addEventListener('pointermove', onMove);
+      splitterEl.addEventListener('pointerup', onUp);
+      splitterEl.addEventListener('pointercancel', onUp);
+    });
+  }
+
+  applyLayoutWidths(loadLayoutWidths());
+  attachSplitter(el.splitterLeft, 'sidebar');
+  attachSplitter(el.splitterRight, 'inspector');
 
   // Phase Select & Pipeline Stepper
   el.modeSelect.addEventListener('change', updatePipelineUI);
@@ -2039,6 +2895,15 @@
       return;
     }
 
+    if (e.key.toLowerCase() === 'g') {
+      const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
+      if (!openModal) {
+        e.preventDefault();
+        setMissionGridOpen(!state.gridOpen);
+      }
+      return;
+    }
+
     if (e.key === 'Enter' && document.activeElement !== el.promptInput) {
       const openModal = document.querySelector('.modal-backdrop:not(.hidden)');
       if (!openModal && !el.btnSend.disabled) {
@@ -2120,7 +2985,18 @@
     }
   });
 
-  el.btnRefreshArtifacts.addEventListener('click', refreshArtifacts);
+  el.btnRefreshArtifacts.addEventListener('click', async () => {
+    if (el.btnRefreshArtifacts.classList.contains('is-spinning')) return;
+    el.btnRefreshArtifacts.classList.add('is-spinning');
+    try {
+      await refreshWorkspaces({ keepActiveChat: true, forceArtifacts: true });
+      showToast(state.activeWorkspace ? 'Artefactos, Git y proyectos actualizados.' : 'Lista de proyectos actualizada.');
+    } catch (err) {
+      showToast(err.message || 'No se pudo refrescar.');
+    } finally {
+      setTimeout(() => el.btnRefreshArtifacts.classList.remove('is-spinning'), 350);
+    }
+  });
 
   el.intentEditor.addEventListener('input', () => {
     state.dirty.intent = true;
@@ -2235,6 +3111,13 @@
     }
   });
 
+  if (el.workspaceSearch) {
+    el.workspaceSearch.addEventListener('input', () => {
+      state.workspaceFilter = el.workspaceSearch.value;
+      renderWorkspaces();
+    });
+  }
+
   // Bootstrap
   if (/Win/i.test(navigator.platform || navigator.userAgent || '')) {
     el.btnPickOpenFolder.textContent = 'Explorador…';
@@ -2247,5 +3130,5 @@
   }
   applyTheme(state.theme);
   updatePipelineUI();
-  refreshWorkspaces().catch((err) => showToast(err.message));
+  loadServerConfig().then(() => refreshWorkspaces()).catch((err) => showToast(err.message));
 })();

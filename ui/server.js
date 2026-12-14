@@ -16,6 +16,7 @@ const FACTORY_BIN = path.join(FACTORY_HOME, 'bin', 'factory');
 const FACTORY_CLI_JS = path.join(FACTORY_HOME, 'bin', 'factory-cli.js');
 const PROMPTS_DIR = path.join(FACTORY_HOME, 'prompts');
 const WORKSPACES_FILE = path.join(HOME_DIR, '.ai-factory', 'workspaces.json');
+const CONFIG_FILE = path.join(HOME_DIR, '.ai-factory', 'config.json');
 
 const IGNORED_HOME_DIRS = new Set([
   'Applications',
@@ -56,7 +57,176 @@ const DEFAULT_PHASE_AGENT = {
   audit: 'opus',
 };
 
+const DEFAULT_PHASE_EFFORT = {
+  discover: 'medium',
+  spec: 'high',
+  plan: 'medium',
+  'test-gen': 'medium',
+  build: 'medium',
+  qa: 'medium',
+  audit: 'high',
+};
+
+const FACTORY_PRESETS = {
+  'pattern-a': {
+    id: 'pattern-a',
+    name: 'Patrón A · Ahorro Claude',
+    badge: 'Recomendado',
+    description: 'Opus diseña la arquitectura (Spec) y audita el diff final (Audit). Gemini 4 Neon ejecuta Plan, Tests, Build y QA.',
+    phaseAgents: {
+      discover: 'gemini',
+      spec: 'opus',
+      plan: 'gemini',
+      'test-gen': 'gemini',
+      build: 'gemini',
+      qa: 'gemini',
+      audit: 'opus',
+    },
+    phaseEfforts: {
+      discover: 'medium',
+      spec: 'high',
+      plan: 'medium',
+      'test-gen': 'medium',
+      build: 'medium',
+      qa: 'medium',
+      audit: 'high',
+    },
+  },
+  'pattern-b': {
+    id: 'pattern-b',
+    name: 'Patrón B · Backend / Crítico',
+    badge: 'Alta precisión',
+    description: 'Gemini explora y redacta el borrador; Opus planifica e implementa el código complejo; Gemini realiza QA y Audit cruzado.',
+    phaseAgents: {
+      discover: 'gemini',
+      spec: 'gemini',
+      plan: 'opus',
+      'test-gen': 'gemini',
+      build: 'opus',
+      qa: 'gemini',
+      audit: 'gemini',
+    },
+    phaseEfforts: {
+      discover: 'medium',
+      spec: 'high',
+      plan: 'high',
+      'test-gen': 'medium',
+      build: 'high',
+      qa: 'medium',
+      audit: 'high',
+    },
+  },
+  'full-gemini': {
+    id: 'full-gemini',
+    name: 'Full Gemini · Máximo ahorro',
+    badge: '0% cuota Claude',
+    description: 'Todas las fases corren en Gemini AI Pro / Neon para reservar por completo tu cuota semanal de Claude.',
+    phaseAgents: {
+      discover: 'gemini',
+      spec: 'gemini',
+      plan: 'gemini',
+      'test-gen': 'gemini',
+      build: 'gemini',
+      qa: 'gemini',
+      audit: 'gemini',
+    },
+    phaseEfforts: {
+      discover: 'medium',
+      spec: 'high',
+      plan: 'medium',
+      'test-gen': 'medium',
+      build: 'medium',
+      qa: 'medium',
+      audit: 'high',
+    },
+  },
+  'claude-heavy': {
+    id: 'claude-heavy',
+    name: 'Claude Heavy · Cross-Review Gemini',
+    badge: 'Calidad Claude',
+    description: 'Opus define Spec, Sonnet implementa Plan/Tests/Build y Gemini hace QA + Audit independiente para evitar sesgo.',
+    phaseAgents: {
+      discover: 'gemini',
+      spec: 'opus',
+      plan: 'sonnet',
+      'test-gen': 'sonnet',
+      build: 'sonnet',
+      qa: 'gemini',
+      audit: 'gemini',
+    },
+    phaseEfforts: {
+      discover: 'medium',
+      spec: 'high',
+      plan: 'medium',
+      'test-gen': 'medium',
+      build: 'medium',
+      qa: 'medium',
+      audit: 'high',
+    },
+  },
+};
+
+const DEFAULT_AUTOPILOT = {
+  enabled: false,
+  pauseAfter: ['discover', 'spec'],
+  buildAll: true,
+};
+
+function loadFactoryConfig() {
+  const fallback = {
+    preset: 'pattern-a',
+    phaseAgents: { ...FACTORY_PRESETS['pattern-a'].phaseAgents },
+    phaseEfforts: { ...DEFAULT_PHASE_EFFORT },
+    projectRoots: [],
+    autopilot: { ...DEFAULT_AUTOPILOT, pauseAfter: [...DEFAULT_AUTOPILOT.pauseAfter] },
+  };
+  try {
+    if (!fs.existsSync(CONFIG_FILE)) return fallback;
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    const validAgents = new Set(['gemini', 'sonnet', 'opus']);
+    const validEfforts = new Set(['low', 'medium', 'high', 'max']);
+    const validPhases = new Set(['discover', 'spec', 'plan', 'test-gen', 'build', 'qa', 'audit']);
+    const phaseAgents = { ...fallback.phaseAgents };
+    const phaseEfforts = { ...fallback.phaseEfforts };
+    if (raw.phaseAgents && typeof raw.phaseAgents === 'object') {
+      for (const k of Object.keys(phaseAgents)) {
+        if (validAgents.has(raw.phaseAgents[k])) phaseAgents[k] = raw.phaseAgents[k];
+      }
+    }
+    if (raw.phaseEfforts && typeof raw.phaseEfforts === 'object') {
+      for (const k of Object.keys(phaseEfforts)) {
+        if (validEfforts.has(raw.phaseEfforts[k])) phaseEfforts[k] = raw.phaseEfforts[k];
+      }
+    }
+    const projectRoots = Array.isArray(raw.projectRoots)
+      ? raw.projectRoots.map((p) => String(p || '').trim()).filter(Boolean)
+      : [];
+    const preset = typeof raw.preset === 'string' && (FACTORY_PRESETS[raw.preset] || raw.preset === 'custom')
+      ? raw.preset
+      : 'custom';
+    const autopilot = { ...fallback.autopilot };
+    if (raw.autopilot && typeof raw.autopilot === 'object') {
+      if (typeof raw.autopilot.enabled === 'boolean') autopilot.enabled = raw.autopilot.enabled;
+      if (typeof raw.autopilot.buildAll === 'boolean') autopilot.buildAll = raw.autopilot.buildAll;
+      if (Array.isArray(raw.autopilot.pauseAfter)) {
+        autopilot.pauseAfter = raw.autopilot.pauseAfter.filter((p) => validPhases.has(p));
+      }
+    }
+    return { preset, phaseAgents, phaseEfforts, projectRoots, autopilot };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveFactoryConfig(nextConfig) {
+  fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(nextConfig, null, 2), 'utf8');
+  return nextConfig;
+}
+
 function summarizeRun(run) {
+  const rawPreview = (run.assistantText || run.logsText || '').trim();
+  const previewTail = rawPreview.length > 320 ? `…${rawPreview.slice(-320)}` : rawPreview;
   return {
     runId: run.runId,
     workspace: run.workspace,
@@ -69,6 +239,7 @@ function summarizeRun(run) {
     endedAt: run.endedAt,
     exitCode: run.exitCode,
     signal: run.signal,
+    previewTail,
   };
 }
 
@@ -188,15 +359,110 @@ function recordRecentWorkspace(dirPath) {
   return nextState;
 }
 
+function normalizeFsKey(p) {
+  const resolved = path.resolve(p);
+  return IS_WIN ? resolved.toLowerCase() : resolved;
+}
+
+function readGitHeadBranch(gitDirPath) {
+  try {
+    const headFile = path.join(gitDirPath, 'HEAD');
+    if (!fs.existsSync(headFile)) return null;
+    const raw = fs.readFileSync(headFile, 'utf8').trim();
+    if (raw.startsWith('ref:')) {
+      return raw.replace(/^ref:\s*/, '').replace(/^refs\/heads\//, '').trim() || null;
+    }
+    return raw ? raw.slice(0, 7) : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseWorktreeGitFile(dirPath) {
+  try {
+    const gitFile = path.join(dirPath, '.git');
+    if (!fs.existsSync(gitFile) || !fs.statSync(gitFile).isFile()) return null;
+    const content = fs.readFileSync(gitFile, 'utf8').trim();
+    const match = content.match(/^gitdir:\s*(.+)$/im);
+    if (!match || !match[1]) return null;
+    const resolvedGitDir = path.resolve(dirPath, match[1].trim());
+    const wtMatch = resolvedGitDir.match(/^(.*)[/\\]\.git[/\\]worktrees[/\\][^/\\]+$/);
+    if (!wtMatch || !wtMatch[1]) {
+      return { parentRepoPath: null, gitDir: resolvedGitDir, branch: readGitHeadBranch(resolvedGitDir) };
+    }
+    const parentCandidate = wtMatch[1];
+    const parentRepoPath = fs.existsSync(parentCandidate) ? fs.realpathSync(parentCandidate) : path.resolve(parentCandidate);
+    return {
+      parentRepoPath,
+      gitDir: resolvedGitDir,
+      branch: readGitHeadBranch(resolvedGitDir),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function discoverChildWorktrees(mainRepoPath, recentMap) {
+  const wtMetaDir = path.join(mainRepoPath, '.git', 'worktrees');
+  if (!fs.existsSync(wtMetaDir)) return [];
+  const children = [];
+  for (const entry of safeReaddir(wtMetaDir)) {
+    if (!entry.isDirectory()) continue;
+    const metaFolder = path.join(wtMetaDir, entry.name);
+    const gitdirPointerFile = path.join(metaFolder, 'gitdir');
+    if (!fs.existsSync(gitdirPointerFile)) continue;
+    try {
+      const pointerRaw = fs.readFileSync(gitdirPointerFile, 'utf8').trim();
+      if (!pointerRaw) continue;
+      const dotGitPath = path.resolve(metaFolder, pointerRaw);
+      const wtDir = path.dirname(dotGitPath);
+      if (!fs.existsSync(wtDir) || !fs.statSync(wtDir).isDirectory()) continue;
+      const realWtDir = fs.realpathSync(wtDir);
+      const recentEntry = recentMap.get(realWtDir);
+      children.push({
+        path: realWtDir,
+        name: path.basename(realWtDir) || entry.name,
+        branch: readGitHeadBranch(metaFolder) || entry.name,
+        initialized: fs.existsSync(path.join(realWtDir, 'docs', 'factory')),
+        isGit: true,
+        isWorktree: true,
+        parentRepoPath: mainRepoPath,
+        activeRun: getActiveRunForWorkspace(realWtDir),
+        recent: Boolean(recentEntry),
+        lastOpened: recentEntry ? recentEntry.lastOpened : null,
+      });
+    } catch {
+      // Skip invalid or stale worktree pointers
+    }
+  }
+  return children.sort((a, b) => {
+    if (Boolean(a.activeRun) !== Boolean(b.activeRun)) return a.activeRun ? -1 : 1;
+    return (a.branch || a.name).localeCompare(b.branch || b.name);
+  });
+}
+
 function inspectWorkspace(dirPath, recentMap) {
   const initialized = fs.existsSync(path.join(dirPath, 'docs', 'factory'));
   const gitMarker = path.join(dirPath, '.git');
   let isGit = false;
   let isWorktree = false;
+  let parentRepoPath = null;
+  let branch = null;
+
   if (fs.existsSync(gitMarker)) {
     isGit = true;
     try {
-      isWorktree = fs.statSync(gitMarker).isFile();
+      const stat = fs.statSync(gitMarker);
+      if (stat.isFile()) {
+        isWorktree = true;
+        const wtInfo = parseWorktreeGitFile(dirPath);
+        if (wtInfo) {
+          parentRepoPath = wtInfo.parentRepoPath;
+          branch = wtInfo.branch;
+        }
+      } else if (stat.isDirectory()) {
+        branch = readGitHeadBranch(gitMarker);
+      }
     } catch {
       isWorktree = false;
     }
@@ -206,9 +472,12 @@ function inspectWorkspace(dirPath, recentMap) {
   return {
     path: dirPath,
     name: path.basename(dirPath) || dirPath,
+    branch,
     initialized,
     isGit,
     isWorktree,
+    parentRepoPath,
+    worktrees: [],
     activeRun,
     recent: Boolean(recentEntry),
     lastOpened: recentEntry ? recentEntry.lastOpened : null,
@@ -244,8 +513,6 @@ function scanProjectsInRoot(rootDir, discovered, recentMap, depth = 0, maxDepth 
     }
     if (depth + 1 < maxDepth) {
       scanProjectsInRoot(real, discovered, recentMap, depth + 1, maxDepth);
-    } else if (depth === 0 && !discovered.has(real)) {
-      discovered.set(real, inspectWorkspace(real, recentMap));
     }
   }
 }
@@ -266,12 +533,14 @@ function discoverWorkspaces() {
     }
   }
 
+  const savedConfig = loadFactoryConfig();
   const envRoots = String(process.env.FACTORY_PROJECT_ROOTS || '')
     .split(path.delimiter)
     .map((s) => s.trim())
     .filter(Boolean);
 
   const candidateRoots = [
+    ...savedConfig.projectRoots.map(expandHome).filter(Boolean),
     ...envRoots,
     ...(IS_WIN ? ['C:\\PROYECTOS', 'C:\\Proyectos', 'D:\\PROYECTOS', 'D:\\Proyectos'] : []),
     path.join(HOME_DIR, 'Projects'),
@@ -287,7 +556,7 @@ function discoverWorkspaces() {
     try {
       if (fs.existsSync(root) && fs.statSync(root).isDirectory()) {
         const realRoot = fs.realpathSync(root);
-        const normKey = IS_WIN ? realRoot.toLowerCase() : realRoot;
+        const normKey = normalizeFsKey(realRoot);
         if (seenRoots.has(normKey)) continue;
         seenRoots.add(normKey);
         availableBasePaths.push(realRoot);
@@ -297,18 +566,20 @@ function discoverWorkspaces() {
       // Ignore inaccessible candidate roots
     }
   }
-  if (!seenRoots.has(IS_WIN ? HOME_DIR.toLowerCase() : HOME_DIR)) {
+  if (!seenRoots.has(normalizeFsKey(HOME_DIR))) {
     availableBasePaths.push(HOME_DIR);
   }
 
-  // Also include project-like folders directly under HOME_DIR
+  // Only include actual Git repositories or Factory-initialized folders directly under HOME_DIR
   for (const entry of safeReaddir(HOME_DIR)) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
     if (IGNORED_HOME_DIRS.has(entry.name) || entry.name.startsWith('OneDrive')) continue;
     const full = path.join(HOME_DIR, entry.name);
     try {
       const real = fs.realpathSync(full);
-      if (!discovered.has(real)) {
+      const hasGit = fs.existsSync(path.join(real, '.git'));
+      const hasFactory = fs.existsSync(path.join(real, 'docs', 'factory'));
+      if ((hasGit || hasFactory) && !discovered.has(real)) {
         discovered.set(real, inspectWorkspace(real, recentMap));
       }
     } catch {
@@ -316,21 +587,69 @@ function discoverWorkspaces() {
     }
   }
 
-  const workspaces = Array.from(discovered.values()).sort((a, b) => {
-    if (a.path === state.activeWorkspace) return -1;
-    if (b.path === state.activeWorkspace) return 1;
-    if (Boolean(a.activeRun) !== Boolean(b.activeRun)) return a.activeRun ? -1 : 1;
-    if (a.recent && !b.recent) return -1;
-    if (!a.recent && b.recent) return 1;
-    if (a.lastOpened && b.lastOpened) return b.lastOpened.localeCompare(a.lastOpened);
-    if (a.initialized !== b.initialized) return a.initialized ? -1 : 1;
-    return a.name.localeCompare(b.name);
-  });
+  // Group secondary git worktrees nested inside their parent repository
+  const topLevelByKey = new Map();
+  const looseWorktrees = [];
+
+  for (const item of discovered.values()) {
+    if (item.isWorktree && item.parentRepoPath && fs.existsSync(item.parentRepoPath)) {
+      const parentKey = normalizeFsKey(item.parentRepoPath);
+      if (!topLevelByKey.has(parentKey)) {
+        const parentWs = discovered.get(item.parentRepoPath) || inspectWorkspace(item.parentRepoPath, recentMap);
+        topLevelByKey.set(parentKey, parentWs);
+      }
+      looseWorktrees.push(item);
+      continue;
+    }
+    const key = normalizeFsKey(item.path);
+    if (!topLevelByKey.has(key)) {
+      topLevelByKey.set(key, item);
+    }
+  }
+
+  for (const project of topLevelByKey.values()) {
+    if (!project.isGit || project.isWorktree) continue;
+    const wtMap = new Map();
+    for (const child of discoverChildWorktrees(project.path, recentMap)) {
+      wtMap.set(normalizeFsKey(child.path), child);
+    }
+    for (const wt of looseWorktrees) {
+      if (wt.parentRepoPath && normalizeFsKey(wt.parentRepoPath) === normalizeFsKey(project.path)) {
+        const key = normalizeFsKey(wt.path);
+        if (!wtMap.has(key)) {
+          wtMap.set(key, wt);
+        }
+      }
+    }
+    project.worktrees = Array.from(wtMap.values()).sort((a, b) => {
+      if (Boolean(a.activeRun) !== Boolean(b.activeRun)) return a.activeRun ? -1 : 1;
+      return (a.branch || a.name).localeCompare(b.branch || b.name);
+    });
+  }
 
   let activeWorkspace = state.activeWorkspace;
   if (activeWorkspace && !fs.existsSync(activeWorkspace)) {
     activeWorkspace = null;
   }
+  const activeKey = activeWorkspace ? normalizeFsKey(activeWorkspace) : null;
+
+  const projectContainsActive = (proj) => {
+    if (!activeKey) return false;
+    if (normalizeFsKey(proj.path) === activeKey) return true;
+    return Array.isArray(proj.worktrees) && proj.worktrees.some((w) => normalizeFsKey(w.path) === activeKey);
+  };
+
+  const projectHasRunning = (proj) =>
+    Boolean(proj.activeRun) || (Array.isArray(proj.worktrees) && proj.worktrees.some((w) => Boolean(w.activeRun)));
+
+  const workspaces = Array.from(topLevelByKey.values()).sort((a, b) => {
+    if (projectContainsActive(a) !== projectContainsActive(b)) return projectContainsActive(a) ? -1 : 1;
+    if (projectHasRunning(a) !== projectHasRunning(b)) return projectHasRunning(a) ? -1 : 1;
+    if (a.recent !== b.recent) return a.recent ? -1 : 1;
+    if (a.lastOpened && b.lastOpened) return b.lastOpened.localeCompare(a.lastOpened);
+    if (a.initialized !== b.initialized) return a.initialized ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
 
   return {
     activeWorkspace,
@@ -644,6 +963,109 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, port: PORT });
 });
 
+app.get('/api/config', (_req, res) => {
+  try {
+    const config = loadFactoryConfig();
+    res.json({
+      config,
+      presets: Object.values(FACTORY_PRESETS),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/config', (req, res) => {
+  try {
+    const current = loadFactoryConfig();
+    const body = req.body || {};
+    const validAgents = new Set(['gemini', 'sonnet', 'opus']);
+    const validEfforts = new Set(['low', 'medium', 'high', 'max']);
+
+    let nextPreset = current.preset;
+    const nextAgents = { ...current.phaseAgents };
+    const nextEfforts = { ...current.phaseEfforts };
+
+    if (typeof body.preset === 'string' && FACTORY_PRESETS[body.preset]) {
+      nextPreset = body.preset;
+      Object.assign(nextAgents, FACTORY_PRESETS[body.preset].phaseAgents);
+      Object.assign(nextEfforts, FACTORY_PRESETS[body.preset].phaseEfforts);
+    } else if (body.preset === 'custom') {
+      nextPreset = 'custom';
+    }
+
+    if (body.phaseAgents && typeof body.phaseAgents === 'object') {
+      for (const key of Object.keys(nextAgents)) {
+        if (validAgents.has(body.phaseAgents[key])) {
+          nextAgents[key] = body.phaseAgents[key];
+        }
+      }
+    }
+
+    if (body.phaseEfforts && typeof body.phaseEfforts === 'object') {
+      for (const key of Object.keys(nextEfforts)) {
+        if (validEfforts.has(body.phaseEfforts[key])) {
+          nextEfforts[key] = body.phaseEfforts[key];
+        }
+      }
+    }
+
+    // Check if the resulting phaseAgents still match a preset
+    if (nextPreset !== 'custom' && FACTORY_PRESETS[nextPreset]) {
+      const target = FACTORY_PRESETS[nextPreset].phaseAgents;
+      const matches = Object.keys(target).every((k) => nextAgents[k] === target[k]);
+      if (!matches) nextPreset = 'custom';
+    }
+
+    let nextRoots = current.projectRoots;
+    if (Array.isArray(body.projectRoots)) {
+      const seen = new Set();
+      nextRoots = [];
+      for (const rawRoot of body.projectRoots) {
+        const cleaned = String(rawRoot || '').trim();
+        if (!cleaned) continue;
+        const expanded = expandHome(cleaned);
+        const key = normalizeFsKey(expanded);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        nextRoots.push(expanded);
+      }
+    }
+
+    const nextAutopilot = {
+      ...current.autopilot,
+      pauseAfter: Array.isArray(current.autopilot && current.autopilot.pauseAfter)
+        ? [...current.autopilot.pauseAfter]
+        : [...DEFAULT_AUTOPILOT.pauseAfter],
+    };
+    if (body.autopilot && typeof body.autopilot === 'object') {
+      const validPhases = new Set(['discover', 'spec', 'plan', 'test-gen', 'build', 'qa', 'audit']);
+      if (typeof body.autopilot.enabled === 'boolean') nextAutopilot.enabled = body.autopilot.enabled;
+      if (typeof body.autopilot.buildAll === 'boolean') nextAutopilot.buildAll = body.autopilot.buildAll;
+      if (Array.isArray(body.autopilot.pauseAfter)) {
+        nextAutopilot.pauseAfter = [...new Set(body.autopilot.pauseAfter.filter((p) => validPhases.has(p)))];
+      }
+    }
+
+    const saved = saveFactoryConfig({
+      preset: nextPreset,
+      phaseAgents: nextAgents,
+      phaseEfforts: nextEfforts,
+      projectRoots: nextRoots,
+      autopilot: nextAutopilot,
+    });
+
+    res.json({
+      ok: true,
+      config: saved,
+      presets: Object.values(FACTORY_PRESETS),
+      state: discoverWorkspaces(),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/api/system/pick-folder', (_req, res) => {
   const platform = process.platform;
   if (platform === 'darwin') {
@@ -670,18 +1092,17 @@ app.post('/api/system/pick-folder', (_req, res) => {
   }
 
   if (platform === 'win32') {
-    const psScript = [
-      'Add-Type -AssemblyName System.Windows.Forms;',
-      '$f = New-Object System.Windows.Forms.FolderBrowserDialog;',
-      '$f.Description = "Selecciona la carpeta del proyecto";',
-      '$f.ShowNewFolderButton = $true;',
-      '$top = New-Object System.Windows.Forms.Form;',
-      '$top.TopMost = $true;',
-      'if ($f.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($f.SelectedPath) }',
-    ].join(' ');
+    const pickerScript = path.join(__dirname, 'pick-folder-win.ps1');
+    const preferredInitial = ['C:\\PROYECTOS', 'C:\\Proyectos', path.join(HOME_DIR, 'Projects'), HOME_DIR].find(
+      (dir) => fs.existsSync(dir)
+    );
+    const psArgs = ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', pickerScript];
+    if (preferredInitial) {
+      psArgs.push('-InitialDir', preferredInitial);
+    }
     execFile(
       'powershell.exe',
-      ['-NoProfile', '-STA', '-Command', psScript],
+      psArgs,
       { timeout: 120000, windowsHide: true },
       (err, stdout) => {
         if (err) {
