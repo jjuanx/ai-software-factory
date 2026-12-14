@@ -661,14 +661,14 @@ function discoverWorkspaces() {
 function runFactoryInit(targetDir) {
   const env = buildSanitizedEnv();
   if (IS_WIN || !fs.existsSync(FACTORY_BIN)) {
-    execFileSync(process.execPath, [FACTORY_CLI_JS, 'init'], {
+    execFileSync(process.execPath, [FACTORY_CLI_JS, 'init'], { windowsHide: true,
       cwd: targetDir,
       env,
       encoding: 'utf8',
     });
     return;
   }
-  execFileSync(FACTORY_BIN, ['init'], {
+  execFileSync(FACTORY_BIN, ['init'], { windowsHide: true,
     cwd: targetDir,
     env,
     encoding: 'utf8',
@@ -695,7 +695,7 @@ function resolveWorkspaceParam(req) {
 
 function whereWindowsCandidates(cmd, env) {
   try {
-    const out = execFileSync('where.exe', [cmd], {
+    const out = execFileSync('where.exe', [cmd], { windowsHide: true,
       env,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -714,7 +714,7 @@ function commandExists(cmd, env) {
     return whereWindowsCandidates(cmd, env).length > 0;
   }
   try {
-    execFileSync('which', [cmd], { env, stdio: 'ignore' });
+    execFileSync('which', [cmd], { windowsHide: true, env, stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -796,7 +796,7 @@ function readOptionalFile(filePath) {
 
 function runGitCapture(args, cwd, env, allowDiffExit = false) {
   try {
-    return execFileSync('git', args, {
+    return execFileSync('git', args, { windowsHide: true,
       cwd,
       env,
       encoding: 'utf8',
@@ -1170,7 +1170,7 @@ app.post('/api/workspaces/create', (req, res) => {
     const env = buildSanitizedEnv();
 
     if (!fs.existsSync(path.join(realTarget, '.git'))) {
-      execFileSync('git', ['init'], { cwd: realTarget, env, encoding: 'utf8' });
+      execFileSync('git', ['init'], { windowsHide: true, cwd: realTarget, env, encoding: 'utf8' });
     }
 
     runFactoryInit(realTarget);
