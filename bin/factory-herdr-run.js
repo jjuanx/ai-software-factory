@@ -1,0 +1,34 @@
+#!/usr/bin/env node
+'use strict';
+
+// Persistent wrapper used by the Herdr Factory mod so panes/tabs never vanish
+// when factory-cli.js finishes (exit 0) or blocks with an error (exit 1).
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const cliPath = path.join(__dirname, 'factory-cli.js');
+const cliArgs = process.argv.slice(2);
+const phaseLabel = cliArgs.find((a) => !a.startsWith('-')) || 'factory';
+
+console.log(`\n=== AI Software Factory · ${phaseLabel} ===`);
+console.log(`Directorio: ${process.cwd()}\n`);
+
+const res = spawnSync(process.execPath, [cliPath, ...cliArgs], {
+  stdio: 'inherit',
+  env: process.env,
+});
+
+const code = typeof res.status === 'number' ? res.status : 1;
+if (code === 0) {
+  console.log(`\n=== [Factory] '${phaseLabel}' completado OK (exit 0). El terminal queda abierto. ===\n`);
+} else {
+  console.error(`\n=== [Factory] '${phaseLabel}' detenido (exit ${code}). Revisa el mensaje de arriba. ===\n`);
+}
+
+// Hand over to an interactive shell so Herdr keeps the pane/tab open and usable.
+if (process.platform === 'win32') {
+  spawnSync('powershell.exe', ['-NoLogo'], { stdio: 'inherit', env: process.env });
+} else {
+  const sh = process.env.SHELL || '/bin/bash';
+  spawnSync(sh, ['-i'], { stdio: 'inherit', env: process.env });
+}

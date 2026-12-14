@@ -799,6 +799,14 @@ async function invokeGeminiPhase(promptName, userText, mode = 'auto') {
   return invokeGeminiPrint(mode, full);
 }
 
+function isSpecReady() {
+  if (!fs.existsSync('docs/factory/spec.md')) return false;
+  const spec = fs.readFileSync('docs/factory/spec.md', 'utf8').trim();
+  if (!spec) return false;
+  if (spec.includes('<!-- Flujo de datos') && spec.includes('<!-- Firmas, endpoints') && spec.length < 750) return false;
+  return true;
+}
+
 function validateSpecHandoff(force = false) {
   if (!fs.existsSync('docs/factory/spec.md')) {
     console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec-plan "<descripción>"');
@@ -952,16 +960,38 @@ async function runTrackedPhase(phase, agent, fn) {
 
 async function cmdAutopilot(args) {
   let maxRounds = loadFactoryConfig().autopilot?.maxRounds || 2;
+  const noteParts = [];
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--max-rounds' && i + 1 < args.length) {
       maxRounds = Math.max(1, Math.min(4, Number(args[i + 1]) || 2));
       i += 1;
+    } else if (args[i] === '--effort' && i + 1 < args.length) {
+      EFFORT = normalizeEffort(args[i + 1]);
+      i += 1;
+    } else if (args[i].startsWith('--effort=')) {
+      EFFORT = normalizeEffort(args[i].slice('--effort='.length));
+    } else {
+      noteParts.push(args[i]);
+    }
+  }
+  const userNote = noteParts.join(' ').trim();
+  const cfg = loadFactoryConfig();
+
+  if (!isSpecReady()) {
+    const hasIntent = fs.existsSync('docs/factory/intent.md') && fs.readFileSync('docs/factory/intent.md', 'utf8').trim().length > 250;
+    if (userNote || hasIntent) {
+      const specAgent = cfg.phaseAgents.spec || 'opus';
+      console.log(`\n=== [Autopilot 0/3] Spec + Plan (${specAgent}) ===`);
+      const combinedNote = `${userNote || 'Lee docs/factory/intent.md y el repositorio actual.'}\n\nMODO EXPRESS (1 sola pasada): Además de escribir docs/factory/intent.md y docs/factory/spec.md, genera también docs/factory/plan.md con las tareas atómicas "- [ ] Tarea N: ..." listas para ejecutar con factory build. No dejes preguntas abiertas sin resolver en spec.md; toma decisiones razonables y documéntalas.`;
+      await runTrackedPhase('spec-plan', specAgent, async () => {
+        if (specAgent === 'gemini') await invokeGeminiPhase('triage-gemini.md', combinedNote);
+        else await invokeClaudePhase(specAgent, 'triage-gemini.md', combinedNote);
+      });
     }
   }
 
   validateSpecHandoff(false);
 
-  const cfg = loadFactoryConfig();
   const planPath = path.join('docs', 'factory', 'plan.md');
   const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
   const hasRealTasks = /^\s*[-*]\s*\[\s\]\s+/m.test(planText) && !planText.includes('Triaje y especificación (`factory spec');

@@ -21,6 +21,7 @@ import {
 } from "herdr";
 
 const FACTORY_CLI_DEFAULT = "C:\\PROYECTOS\\ai-software-factory\\bin\\factory-cli.js";
+const FACTORY_RUNNER_DEFAULT = "C:\\PROYECTOS\\ai-software-factory\\bin\\factory-herdr-run.js";
 
 const PRESETS = [
   {
@@ -158,6 +159,7 @@ export default class FactoryMod extends View {
     });
 
     this.cliPath = localStorage.getItem("factory.cliPath") || FACTORY_CLI_DEFAULT;
+    this.runnerPath = localStorage.getItem("factory.runnerPath") || FACTORY_RUNNER_DEFAULT;
     this.launchTarget = localStorage.getItem("factory.launchTarget") || "tab"; // "tab" | "split"
     this.buildAll = localStorage.getItem("factory.buildAll") === "true";
     this.effort = localStorage.getItem("factory.effort") || "";
@@ -332,8 +334,26 @@ export default class FactoryMod extends View {
     }
 
     const note = this.promptText.trim();
+    const specCheck = checkSpecStatus(this.artifacts.spec);
     if ((phase === "discover" || phase === "spec-plan" || phase === "spec") && !note && !this.artifacts.intent) {
       notify({ title: "Falta descripción", body: `Escribe una breve descripción en el campo superior para lanzar ${phase}.`, level: "warning" });
+      this.input.focus();
+      return;
+    }
+    if ((phase === "build" || phase === "build-pro" || phase === "audit") && !specCheck.ready) {
+      notify({
+        title: "Handoff bloqueado",
+        body: `spec.md no está listo (${specCheck.warning}). Ejecuta primero '1. Spec + Plan' o usa 'Autopilot' con tu descripción.`,
+        level: "warning",
+      });
+      return;
+    }
+    if (phase === "autopilot" && !specCheck.ready && !note && !this.artifacts.intent) {
+      notify({
+        title: "Falta spec o descripción",
+        body: "Escribe arriba la issue/requerimiento para que Autopilot haga Spec + Plan → Build → Verify → Audit.",
+        level: "warning",
+      });
       this.input.focus();
       return;
     }
@@ -352,21 +372,27 @@ export default class FactoryMod extends View {
       cliArgs.push("--all");
     }
     for (const fl of extraFlags) cliArgs.push(fl);
-    if (note && !["verify", "autopilot", "init"].includes(phase)) {
+    if (note && !["verify", "init"].includes(phase)) {
       cliArgs.push(note);
     }
 
-    const argv = ["node", this.cliPath, ...cliArgs];
-    const titleLabel = `Factory · ${phase}${configuredAgent ? ` (${agentBadgeLabel(configuredAgent)})` : ""}`;
+    const argv = ["node", this.runnerPath, ...cliArgs];
+    const titleLabel = `Factory · ${phase}${configuredAgent && phase !== "autopilot" ? ` (${agentBadgeLabel(configuredAgent)})` : ""}`;
 
     const overlayId = props()?.overlay;
     if (overlayId) closeOverlay(overlayId);
 
-    if (this.launchTarget === "split" && focused()?.pane) {
-      run("pane.split", { direction: "right", argv });
+    if (this.launchTarget === "split") {
+      run("terminal.open", { argv, folder: ctx.folder, place: "right" });
     } else {
       run("tab.new", { name: titleLabel, folder: ctx.folder, argv });
     }
+
+    notify({
+      title: `Factory · ${phase}`,
+      body: `Iniciado en ${ctx.name} (${this.launchTarget === "split" ? "split derecho" : "nueva pestaña"}). El terminal permanecerá abierto al terminar.`,
+      level: "info",
+    });
 
     if (note) {
       this.promptText = "";
@@ -796,8 +822,8 @@ export default class FactoryMod extends View {
               .child(
                 actionCard(
                   "phase-autopilot",
-                  "⚡ Autopilot (Plan → Build → Verify → Audit)",
-                  "Encadena fases con tope duro de 2 rondas de fix si falla el build",
+                  "⚡ Autopilot (Spec → Build → Verify → Audit)",
+                  "Si falta spec.md la genera; luego encadena Build → Verify (máx 2 fixes) → Audit",
                   "Auto",
                   false,
                   (_e, cx) => this.launchPhase("autopilot", cx)
