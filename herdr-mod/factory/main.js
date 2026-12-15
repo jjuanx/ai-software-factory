@@ -21,8 +21,13 @@ import {
   window as appWindow,
 } from "herdr";
 
-const FACTORY_CLI_DEFAULT = "C:\\PROYECTOS\\ai-software-factory\\bin\\factory-cli.js";
-const FACTORY_RUNNER_DEFAULT = "C:\\PROYECTOS\\ai-software-factory\\bin\\factory-herdr-run.js";
+function defaultCliPath() {
+  return joinPath(home(), ".ai-factory", "bin", "factory-cli.js");
+}
+
+function defaultRunnerPath() {
+  return joinPath(home(), ".ai-factory", "bin", "factory-herdr-run.js");
+}
 
 const PRESETS = [
   {
@@ -220,8 +225,8 @@ export default class FactoryMod extends View {
       }
     });
 
-    this.cliPath = localStorage.getItem("factory.cliPath") || FACTORY_CLI_DEFAULT;
-    this.runnerPath = localStorage.getItem("factory.runnerPath") || FACTORY_RUNNER_DEFAULT;
+    this.cliPath = localStorage.getItem("factory.cliPath") || defaultCliPath();
+    this.runnerPath = localStorage.getItem("factory.runnerPath") || defaultRunnerPath();
     this.launchTarget = localStorage.getItem("factory.launchTarget") || "tab"; // "tab" | "split"
     this.buildAll = localStorage.getItem("factory.buildAll") === "true";
     this.effort = localStorage.getItem("factory.effort") || "";
