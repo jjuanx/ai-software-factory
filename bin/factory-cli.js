@@ -12,30 +12,96 @@ const HOME_DIR = os.homedir();
 const FACTORY_HOME = process.env.FACTORY_HOME || path.resolve(__dirname, '..');
 const PROMPTS_DIR = path.join(FACTORY_HOME, 'prompts');
 const CONFIG_FILE = path.join(HOME_DIR, '.ai-factory', 'config.json');
+const RUNS_LOG_FILE = path.join(HOME_DIR, '.ai-factory', 'runs.jsonl');
 let EFFORT = process.env.FACTORY_EFFORT || '';
 
-function loadSavedFactoryConfig() {
+const FACTORY_PRESETS = {
+  'pattern-a': {
+    id: 'pattern-a',
+    name: 'Patrón A · Ahorro Claude',
+    phaseAgents: { discover: 'gemini', spec: 'opus', plan: 'gemini', 'test-gen': 'gemini', build: 'gemini', qa: 'gemini', audit: 'opus' },
+    phaseEfforts: { discover: 'medium', spec: 'high', plan: 'medium', 'test-gen': 'medium', build: 'medium', qa: 'medium', audit: 'high' },
+  },
+  'pattern-b': {
+    id: 'pattern-b',
+    name: 'Patrón B · Backend Crítico',
+    phaseAgents: { discover: 'gemini', spec: 'gemini', plan: 'opus', 'test-gen': 'gemini', build: 'opus', qa: 'gemini', audit: 'gemini' },
+    phaseEfforts: { discover: 'medium', spec: 'high', plan: 'high', 'test-gen': 'medium', build: 'high', qa: 'medium', audit: 'high' },
+  },
+  'full-gemini': {
+    id: 'full-gemini',
+    name: 'Full Gemini · Máximo ahorro',
+    phaseAgents: { discover: 'gemini', spec: 'gemini', plan: 'gemini', 'test-gen': 'gemini', build: 'gemini', qa: 'gemini', audit: 'gemini' },
+    phaseEfforts: { discover: 'medium', spec: 'high', plan: 'medium', 'test-gen': 'medium', build: 'medium', qa: 'medium', audit: 'high' },
+  },
+  'claude-heavy': {
+    id: 'claude-heavy',
+    name: 'Claude Heavy · Cross-Review Gemini',
+    phaseAgents: { discover: 'gemini', spec: 'opus', plan: 'sonnet', 'test-gen': 'sonnet', build: 'sonnet', qa: 'gemini', audit: 'gemini' },
+    phaseEfforts: { discover: 'medium', spec: 'high', plan: 'medium', 'test-gen': 'medium', build: 'medium', qa: 'medium', audit: 'high' },
+  },
+};
+
+function loadFactoryConfig() {
+  const def = FACTORY_PRESETS['pattern-a'];
+  const fallback = {
+    preset: 'pattern-a',
+    phaseAgents: { ...def.phaseAgents },
+    phaseEfforts: { ...def.phaseEfforts },
+    projectRoots: [],
+    autopilot: { enabled: false, pauseAfter: ['discover', 'spec'], buildAll: true, maxRounds: 2 },
+  };
   try {
-    if (!fs.existsSync(CONFIG_FILE)) return {};
-    const parsed = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (!fs.existsSync(CONFIG_FILE)) return fallback;
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    return {
+      ...fallback,
+      ...raw,
+      phaseAgents: { ...fallback.phaseAgents, ...(raw.phaseAgents || {}) },
+      phaseEfforts: { ...fallback.phaseEfforts, ...(raw.phaseEfforts || {}) },
+      autopilot: { ...fallback.autopilot, ...(raw.autopilot || {}) },
+    };
   } catch {
-    return {};
+    return fallback;
   }
 }
 
-const SAVED_CONFIG = loadSavedFactoryConfig();
-
-function getConfiguredPhaseAgent(phase, fallback) {
-  const candidate = SAVED_CONFIG.phaseAgents && SAVED_CONFIG.phaseAgents[phase];
-  return ['gemini', 'sonnet', 'opus'].includes(candidate) ? candidate : fallback;
+function saveFactoryConfig(cfg) {
+  fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
 }
 
-function applyConfiguredPhaseEffort(phase) {
-  if (EFFORT) return;
-  const candidate = SAVED_CONFIG.phaseEfforts && SAVED_CONFIG.phaseEfforts[phase];
-  if (['low', 'medium', 'high', 'max'].includes(candidate)) {
-    EFFORT = candidate;
+function getConfiguredAgent(phase, fallback) {
+  const cfg = loadFactoryConfig();
+  return (cfg.phaseAgents && cfg.phaseAgents[phase]) || fallback;
+}
+
+function getConfiguredEffort(phase) {
+  if (EFFORT) return EFFORT;
+  const cfg = loadFactoryConfig();
+  const key = phase === 'spec-plan' ? 'spec' : phase === 'build-fix' || phase === 'build-pro' ? 'build' : phase;
+  return (cfg.phaseEfforts && cfg.phaseEfforts[key]) || '';
+}
+
+function appendRunLog(entry) {
+  try {
+    fs.mkdirSync(path.dirname(RUNS_LOG_FILE), { recursive: true });
+    let branch = '';
+    try {
+      branch = execFileSync('git', ['branch', '--show-current'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    } catch {
+      branch = '';
+    }
+    const record = {
+      ts: new Date().toISOString(),
+      project: path.basename(process.cwd()),
+      cwd: process.cwd(),
+      branch,
+      ...entry,
+    };
+    fs.appendFileSync(RUNS_LOG_FILE, `${JSON.stringify(record)}\n`, 'utf8');
+  } catch {
+    // Non-fatal observability write
   }
 }
 
@@ -76,37 +142,34 @@ function buildSanitizedEnv() {
 const SANITIZED_ENV = buildSanitizedEnv();
 
 function usage() {
-  console.log(`AI Software Factory — Orquestador Multi-Motor (Patrón A: Opus Spec/Audit + Gemini Build)
+  const cfg = loadFactoryConfig();
+  console.log(`AI Software Factory — Orquestador Multi-Motor (Patrón activo: ${cfg.preset})
 
 Uso:
   factory [--effort <nivel>] <subcomando> [argumentos]
 
-Subcomandos:
-  init [--force]         Inicializa docs/factory/{intent,spec,plan}.md,
-                         .claude/settings.json, CLAUDE.md y GEMINI.md
-  discover [--agent A] "<idea>"
-                         Fase 1: Office Hours (preguntas + intent.md) [def: gemini]
-  spec [--agent A] "<descripción>"
-                         Fase 2: Genera intent.md y spec.md [def: opus]
-  plan [--agent A] [notas]
-                         Fase 3: Divide spec.md en tareas atómicas [def: gemini]
-  test-gen [--agent A] [notas]
-                         Fase 4: Escribe tests TDD en rojo [def: gemini]
-  build [--agent A] [--all] [flags]
-                         Fase 5A: Implementa siguiente tarea (o --all) [def: gemini]
-  build-pro [--all]      Fase 5B: Implementa o depura tarea compleja con Opus
-  qa [--agent A] [notas] Fase 6: Ejecuta QA funcional y genera qa-report.md [def: gemini]
-  audit [--agent A]      Fase 7: Audita git diff contra spec.md [def: opus]
-  worktree <list|add|remove> [args]
-                         Gestiona git worktrees aislados por ticket/feature
-  status                 Muestra artefactos existentes y progreso de plan.md
-  ui                     Arranca la interfaz web local (puerto 4321) y la abre
-                         en tu navegador
-  help                   Muestra este menú de ayuda
+Flujo Express (3 pasos recomendados):
+  spec-plan [--agent A] "<desc>"  Paso 1: Genera spec.md + plan.md en 1 pasada [${cfg.phaseAgents.spec}]
+  build [--agent A] [--all]       Paso 2: Valida handoff e implementa [${cfg.phaseAgents.build}]
+  verify                          Gate determinista (build/tests en código puro, 0 tokens)
+  audit [--agent A]               Paso 3: Cross-review read-only de git diff [${cfg.phaseAgents.audit}]
+  autopilot [--max-rounds N]      Encadena Plan -> Build -> Verify (max 2 fixes) -> Audit
 
-Opciones globales:
-  --agent <motor>        gemini (Neon/AI Pro), sonnet u opus
-  --effort <nivel>       Nivel de razonamiento: low, medium, high, max`);
+Flujo completo / utilidades:
+  init [--force]                  Inicializa docs/factory/, .claude/settings.json, CLAUDE.md, GEMINI.md
+  discover [--agent A] "<idea>"   Opcional: Office Hours (preguntas + intent.md) [${cfg.phaseAgents.discover}]
+  spec [--agent A] "<desc>"       Genera intent.md y spec.md [${cfg.phaseAgents.spec}]
+  plan [--agent A] [notas]        Divide spec.md en tareas atómicas [${cfg.phaseAgents.plan}]
+  test-gen [--agent A] [notas]    Escribe tests TDD en rojo [${cfg.phaseAgents['test-gen']}]
+  build-pro [--all]               Build complejo con Opus
+  qa [--agent A] [notas]          QA funcional en qa-report.md [${cfg.phaseAgents.qa}]
+  preset [pattern-a|pattern-b|full-gemini|claude-heavy]
+                                  Muestra o cambia el patrón predefinido activo
+  quota [set|calibrate]           Uso de la factoría en 5h / 7 días y % estimado de la suscripción
+  worktree <list|add|remove>      Gestiona git worktrees aislados
+  status                          Estado de artefactos y progreso de plan.md
+  ui                              Arranca la interfaz web local (puerto 4321)
+  help                            Muestra esta ayuda`);
 }
 
 function normalizeEffort(raw) {
@@ -200,7 +263,7 @@ function resolveSpawnSpec(cmd, args) {
   return { cmd, args, shell: true };
 }
 
-function runInteractiveOrPipe(cmd, args, stdinText = null) {
+function runInteractiveOrPipe(cmd, args, stdinText = null, options = {}) {
   const spec = resolveSpawnSpec(cmd, args);
   const res = spawnSync(spec.cmd, spec.args, {
     env: SANITIZED_ENV,
@@ -212,11 +275,15 @@ function runInteractiveOrPipe(cmd, args, stdinText = null) {
   });
   if (res.error) {
     console.error(`Error ejecutando ${cmd}: ${res.error.message}`);
+    if (options.returnStatus) return 1;
     process.exit(1);
   }
-  if (typeof res.status === 'number' && res.status !== 0) {
-    process.exit(res.status);
+  const code = typeof res.status === 'number' ? res.status : 0;
+  if (options.returnStatus) return code;
+  if (code !== 0) {
+    process.exit(code);
   }
+  return 0;
 }
 
 function requirePrompt(name) {
@@ -228,58 +295,714 @@ function requirePrompt(name) {
   return fs.readFileSync(filePath, 'utf8');
 }
 
-function invokeGeminiPrint(mode, promptText) {
+let LAST_RUN_USAGE = null;
+let LAST_AGENT_TEXT = '';
+
+function formatTokenShort(n) {
+  const num = Number(n || 0);
+  if (!num) return '0';
+  if (num >= 1000000) return `${(num / 1000000).toFixed(2)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  return String(num);
+}
+
+function summarizeToolTarget(input) {
+  if (!input || typeof input !== 'object') return '';
+  const target =
+    input.toolSummary ||
+    input.file_path ||
+    input.Path ||
+    input.path ||
+    input.command ||
+    input.CommandLine ||
+    input.pattern ||
+    input.Pattern ||
+    input.query ||
+    input.Query ||
+    '';
+  if (!target) return '';
+  const s = String(target).replace(/\s+/g, ' ').trim();
+  return s.length > 72 ? `${s.slice(0, 72)}…` : s;
+}
+
+// ---------------------------------------------------------------------------
+// Live state (docs/factory/.factory-live.json) — read by the Herdr Factory mod
+// to draw the pipeline + human activity feed instead of raw terminal noise.
+// ---------------------------------------------------------------------------
+const LIVE_REL = path.join('docs', 'factory', '.factory-live.json');
+const LIVE_MAX_ACTIVITY = 40;
+let LIVE = null;
+let LIVE_LAST_FLUSH = 0;
+
+function phaseNode(phase) {
+  if (['spec-plan', 'spec', 'plan', 'discover'].includes(phase)) return 'spec';
+  if (['build', 'build-fix', 'build-pro', 'test-gen'].includes(phase)) return 'build';
+  if (phase === 'verify') return 'verify';
+  if (phase === 'audit') return 'audit';
+  return null;
+}
+
+function ensureLiveExcluded() {
+  try {
+    const excludePath = runGitCapture(['rev-parse', '--git-path', 'info/exclude']).trim();
+    if (!excludePath) return;
+    const entry = 'docs/factory/.factory-live.json';
+    const current = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+    if (current.split(/\r?\n/).some((l) => l.trim() === entry)) return;
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    fs.appendFileSync(excludePath, `${current && !current.endsWith('\n') ? '\n' : ''}${entry}\n`, 'utf8');
+  } catch {
+    // Not a git repo: nothing to exclude
+  }
+}
+
+function liveBegin(mode) {
+  let prevNodes = {};
+  try {
+    if (fs.existsSync(LIVE_REL)) prevNodes = JSON.parse(fs.readFileSync(LIVE_REL, 'utf8')).nodes || {};
+  } catch {
+    prevNodes = {};
+  }
+  // A new Spec+Plan / Autopilot from scratch resets the whole pipeline.
+  if (mode === 'spec-plan' || mode === 'spec' || mode === 'discover') prevNodes = {};
+  for (const k of Object.keys(prevNodes)) {
+    if (prevNodes[k] && prevNodes[k].status === 'running') prevNodes[k].status = 'failed';
+  }
+  LIVE = {
+    runId: `${Date.now().toString(36)}-${process.pid}`,
+    mode,
+    pid: process.pid,
+    active: true,
+    status: 'running',
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    current: null,
+    nodes: prevNodes,
+    activity: [],
+    blocker: null,
+    summary: '',
+    exitCode: null,
+  };
+  ensureLiveExcluded();
+  liveFlush(true);
+}
+
+function liveFlush(force = false) {
+  if (!LIVE) return;
+  const now = Date.now();
+  if (!force && now - LIVE_LAST_FLUSH < 700) return;
+  LIVE_LAST_FLUSH = now;
+  LIVE.updatedAt = new Date().toISOString();
+  try {
+    fs.mkdirSync(path.dirname(LIVE_REL), { recursive: true });
+    const tmp = `${LIVE_REL}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(LIVE), 'utf8');
+    fs.renameSync(tmp, LIVE_REL);
+  } catch {
+    // Observability must never break a run
+  }
+}
+
+function liveNodeStart(phase, agent) {
+  const node = phaseNode(phase);
+  if (!LIVE || !node) return;
+  LIVE.nodes[node] = {
+    ...(LIVE.nodes[node] || {}),
+    status: 'running',
+    phase,
+    agent,
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+  };
+  LIVE.current = { node, phase, agent, action: 'Arrancando…' };
+  liveActivity('phase', `${phaseTitle(phase)} con ${agentTitle(agent)}`, true);
+}
+
+function liveNodeEnd(phase, agent, statusOrOk, durationSec, usage) {
+  const node = phaseNode(phase);
+  if (!LIVE || !node) return;
+  const st = typeof statusOrOk === 'string' ? statusOrOk : statusOrOk ? 'done' : 'failed';
+  LIVE.nodes[node] = {
+    ...(LIVE.nodes[node] || {}),
+    status: st,
+    phase,
+    agent,
+    endedAt: new Date().toISOString(),
+    durationSec,
+    usage: usage || null,
+  };
+  if (LIVE.current && LIVE.current.node === node) LIVE.current = null;
+  const actKind = st === 'done' ? 'ok' : 'error';
+  const actVerb = st === 'done' ? 'terminado' : st === 'blocked' ? 'bloqueado' : 'falló';
+  liveActivity(actKind, `${phaseTitle(phase)} ${actVerb} (${formatDuration(durationSec)})`, true);
+}
+
+function liveActivity(kind, text, force = false) {
+  if (!LIVE || !text) return;
+  const clean = String(text).replace(/\s+/g, ' ').trim();
+  if (!clean) return;
+  const last = LIVE.activity[LIVE.activity.length - 1];
+  if (last && last.text === clean && last.kind === kind) return;
+  LIVE.activity.push({ ts: new Date().toISOString(), kind, text: clean.length > 180 ? `${clean.slice(0, 180)}…` : clean });
+  if (LIVE.activity.length > LIVE_MAX_ACTIVITY) LIVE.activity.splice(0, LIVE.activity.length - LIVE_MAX_ACTIVITY);
+  if (LIVE.current && ['read', 'edit', 'run', 'search', 'test', 'commit', 'tool', 'say'].includes(kind)) {
+    LIVE.current.action = clean;
+  }
+  liveFlush(force);
+}
+
+function liveEnd(code) {
+  if (!LIVE || !LIVE.active) return;
+  LIVE.active = false;
+  LIVE.exitCode = code;
+  LIVE.current = null;
+  if (code === 0 && !LIVE.blocker) LIVE.status = 'done';
+  else if (code === 2 || LIVE.blocker) LIVE.status = 'blocked';
+  else LIVE.status = 'failed';
+
+  const nodeFinal = LIVE.status === 'done' ? 'done' : LIVE.status === 'blocked' ? 'blocked' : 'failed';
+  for (const k of Object.keys(LIVE.nodes)) {
+    if (LIVE.nodes[k] && LIVE.nodes[k].status === 'running') LIVE.nodes[k].status = nodeFinal;
+  }
+  const msg =
+    LIVE.status === 'done'
+      ? 'Factoría terminada'
+      : LIVE.status === 'blocked'
+      ? `Factoría bloqueada: ${(LIVE.blocker && LIVE.blocker.reason) || 'requiere tu acción'}`
+      : `Factoría detenida (código ${code})`;
+  liveActivity(LIVE.status === 'done' ? 'ok' : 'error', msg, true);
+  liveFlush(true);
+}
+
+function summarizeAgentOutput(text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!lines.length) return '';
+  return lines.slice(0, 4).join(' ').slice(0, 320);
+}
+
+function getPlanCounts() {
+  const planPath = path.join('docs', 'factory', 'plan.md');
+  if (!fs.existsSync(planPath)) return { done: 0, pending: 0, total: 0, nextTask: '' };
+  const lines = fs.readFileSync(planPath, 'utf8').split(/\r?\n/);
+  let done = 0;
+  let pending = 0;
+  let nextTask = '';
+  for (const l of lines) {
+    if (/^\s*[-*]\s*\[[xX]\]\s+/.test(l)) done += 1;
+    else if (/^\s*[-*]\s*\[\s\]\s+/.test(l)) {
+      pending += 1;
+      if (!nextTask) nextTask = l.replace(/^\s*[-*]\s*\[\s\]\s+/, '').trim();
+    }
+  }
+  return { done, pending, total: done + pending, nextTask };
+}
+
+function detectPhaseBlocker(phase, agentText) {
+  const text = String(agentText || '');
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  // 1. Explicit blocker line reported by the agent (e.g. "BLOQUEADO — Docker Desktop no está en ejecución")
+  const blockerLine = lines.find((l) =>
+    /(\*\*BLOQUEAD[OA]\*\*|\bBLOQUEAD[OA]\b\s*[:—-]|no está en ejecución|dockerDesktopLinuxEngine|Permission denied|permission check failed|espera tu aprobación|requiere tu aprobación|no pude continuar)/i.test(
+      l
+    )
+  );
+  if (blockerLine) {
+    const cleanReason = blockerLine.replace(/^[#>*\-\s`]+/, '').replace(/\*\*/g, '').trim().slice(0, 200);
+    const idx = lines.indexOf(blockerLine);
+    const detail = lines
+      .slice(Math.max(0, idx), Math.min(lines.length, idx + 4))
+      .join('\n')
+      .replace(/\*\*/g, '')
+      .slice(0, 420);
+    return { phase, reason: cleanReason, detail };
+  }
+
+  // 2. Incomplete plan after build --all / build-fix
+  if (['build', 'build-fix', 'build-pro'].includes(phase)) {
+    const counts = getPlanCounts();
+    if (counts.total > 0 && counts.pending > 0) {
+      const nextHint = counts.nextTask ? ` Siguiente pendiente: ${counts.nextTask}` : '';
+      return {
+        phase,
+        reason: `Quedaron ${counts.pending}/${counts.total} tareas sin completar en plan.md.`,
+        detail: `${summarizeAgentOutput(text)}${nextHint}`.trim().slice(0, 420),
+      };
+    }
+  }
+
+  return null;
+}
+
+function phaseTitle(phase) {
+  const map = {
+    'spec-plan': 'Spec + Plan',
+    spec: 'Spec',
+    plan: 'Plan',
+    discover: 'Discover',
+    build: 'Build',
+    'build-fix': 'Ronda de fix',
+    'build-pro': 'Build Pro',
+    'test-gen': 'Tests TDD',
+    verify: 'Verify',
+    audit: 'Audit',
+    qa: 'QA',
+  };
+  return map[phase] || phase;
+}
+
+function agentTitle(agent) {
+  if (agent === 'opus') return 'Claude Opus';
+  if (agent === 'sonnet') return 'Claude Sonnet';
+  if (agent === 'gemini') return 'Gemini';
+  return agent || '';
+}
+
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r ? `${m}m ${r}s` : `${m}m`;
+}
+
+function shortPath(p) {
+  if (!p) return '';
+  let s = String(p).replace(/\\/g, '/');
+  const cwd = process.cwd().replace(/\\/g, '/');
+  if (s.toLowerCase().startsWith(`${cwd.toLowerCase()}/`)) s = s.slice(cwd.length + 1);
+  const parts = s.split('/');
+  return parts.length > 3 ? `…/${parts.slice(-3).join('/')}` : s;
+}
+
+// Translates raw tool calls (Claude + agy) into short Spanish sentences.
+function humanizeTool(name, input) {
+  const n = String(name || '').toLowerCase();
+  const inp = input && typeof input === 'object' ? input : {};
+  const file = inp.file_path || inp.Path || inp.path || inp.TargetFile || inp.AbsolutePath || '';
+  const cmdLine = String(inp.command || inp.CommandLine || '').replace(/\s+/g, ' ').trim();
+  const pattern = inp.pattern || inp.Pattern || inp.query || inp.Query || '';
+  const cut = (s, max = 90) => (s.length > max ? `${s.slice(0, max)}…` : s);
+
+  if (/^(read|view_file|read_file|notebookread|view_code_item)$/.test(n)) {
+    return { kind: 'read', icon: '📖', text: `Leyendo ${shortPath(file) || 'archivo'}` };
+  }
+  if (/(edit|write|replace|sed_file|notebook_edit|create_file)/.test(n)) {
+    return { kind: 'edit', icon: '✏️ ', text: `Editando ${shortPath(file) || 'archivo'}` };
+  }
+  if (/(bash|run_command|shell|powershell|exec)/.test(n)) {
+    if (/\bgit\s+commit\b/.test(cmdLine)) {
+      const m = cmdLine.match(/-m\s+["']([^"']+)["']/);
+      return { kind: 'commit', icon: '📦', text: `Commit: ${cut(m ? m[1] : 'cambios', 100)}` };
+    }
+    if (/(\btest\b|deno test|node --test|vitest|jest|pytest|check\.sh|npm run build|tsc\b)/.test(cmdLine)) {
+      return { kind: 'test', icon: '🧪', text: `Probando: ${cut(cmdLine)}` };
+    }
+    return { kind: 'run', icon: '▶ ', text: `Ejecutando: ${cut(cmdLine || 'comando')}` };
+  }
+  if (/(grep|glob|search|find|list_dir|^ls$)/.test(n)) {
+    return { kind: 'search', icon: '🔎', text: `Buscando ${cut(String(pattern || shortPath(file) || inp.DirectoryPath || ''), 70)}`.trim() };
+  }
+  if (/todo/.test(n)) return { kind: 'tool', icon: '🗒 ', text: 'Actualizando su lista de tareas' };
+  const target = summarizeToolTarget(inp);
+  return { kind: 'tool', icon: '🔧', text: `${name}${target ? ` ${target}` : ''}` };
+}
+
+function lastMeaningfulSentence(text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*\-\s`]+/, '').trim())
+    .filter((l) => l.length > 3);
+  return lines.length ? lines[0] : '';
+}
+
+// ---------------------------------------------------------------------------
+// Subscription quota estimate (configurable + calibratable, never exact)
+// ---------------------------------------------------------------------------
+function engineOf(agent) {
+  if (agent === 'gemini') return 'gemini';
+  if (agent === 'opus' || agent === 'sonnet') return 'claude';
+  return null;
+}
+
+function quotaUnits(engine, usage) {
+  if (!usage) return 0;
+  if (engine === 'claude') return typeof usage.costUsd === 'number' ? usage.costUsd : 0;
+  if (engine === 'gemini') return Number(usage.totalTokens || 0);
+  return 0;
+}
+
+function quotaPct(engine, usage, cfg = loadFactoryConfig()) {
+  const q = (cfg.quota && cfg.quota[engine]) || {};
+  const units = quotaUnits(engine, usage);
+  if (!units) return { weekly: null, fiveHour: null };
+  const weeklyCap = engine === 'claude' ? q.weeklyUsd : q.weeklyTokens;
+  const fiveCap = engine === 'claude' ? q.fiveHourUsd : q.fiveHourTokens;
+  return {
+    weekly: weeklyCap ? Number(((units / weeklyCap) * 100).toFixed(1)) : null,
+    fiveHour: fiveCap ? Number(((units / fiveCap) * 100).toFixed(1)) : null,
+  };
+}
+
+function quotaLabel(engine, usage) {
+  if (!engine) return '';
+  const p = quotaPct(engine, usage);
+  if (p.weekly === null && p.fiveHour === null) return ' (cuota sin calibrar: factory quota calibrate)';
+  const parts = [];
+  if (p.weekly !== null) parts.push(`~${p.weekly}% semanal`);
+  if (p.fiveHour !== null) parts.push(`~${p.fiveHour}% de 5h`);
+  return ` (${parts.join(' · ')})`;
+}
+
+function readRunsLog() {
+  if (!fs.existsSync(RUNS_LOG_FILE)) return [];
+  return fs
+    .readFileSync(RUNS_LOG_FILE, 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
+function cmdQuota(args) {
+  const cfg = loadFactoryConfig();
+  cfg.quota = cfg.quota || {};
+  const action = args[0];
+
+  if (action === 'set') {
+    const engine = args[1];
+    const key = args[2];
+    const value = Number(args[3]);
+    const keyMap = {
+      claude: { 'weekly-usd': 'weeklyUsd', '5h-usd': 'fiveHourUsd' },
+      gemini: { 'weekly-tokens': 'weeklyTokens', '5h-tokens': 'fiveHourTokens' },
+    };
+    if (!keyMap[engine] || !keyMap[engine][key] || !(value > 0)) {
+      console.error('Uso: factory quota set claude <weekly-usd|5h-usd> <valor>\n     factory quota set gemini <weekly-tokens|5h-tokens> <valor>');
+      process.exit(1);
+    }
+    cfg.quota[engine] = { ...(cfg.quota[engine] || {}), [keyMap[engine][key]]: value };
+    saveFactoryConfig(cfg);
+    console.log(`Cuota ${engine}.${keyMap[engine][key]} = ${value}`);
+    return;
+  }
+
+  if (action === 'calibrate') {
+    // factory quota calibrate claude 4 [--5h 18]
+    // "La última ejecución de Claude me gastó un 4% semanal (y 18% de las 5h)"
+    const engine = args[1];
+    const weeklyPct = Number(args[2]);
+    const fiveIdx = args.indexOf('--5h');
+    const fivePct = fiveIdx >= 0 ? Number(args[fiveIdx + 1]) : null;
+    if (!['claude', 'gemini'].includes(engine) || !(weeklyPct > 0)) {
+      console.error('Uso: factory quota calibrate <claude|gemini> <% semanal que gastó la última ejecución> [--5h <% de 5h>]');
+      console.error('Ej.: mira /usage antes y después de una fase y pon la diferencia.');
+      process.exit(1);
+    }
+    const last = readRunsLog().reverse().find((r) => engineOf(r.agent) === engine && quotaUnits(engine, r.usage) > 0);
+    if (!last) {
+      console.error(`No hay ejecuciones de ${engine} con uso registrado en ${RUNS_LOG_FILE}.`);
+      process.exit(1);
+    }
+    const units = quotaUnits(engine, last.usage);
+    const q = { ...(cfg.quota[engine] || {}) };
+    if (engine === 'claude') {
+      q.weeklyUsd = Number((units / (weeklyPct / 100)).toFixed(2));
+      if (fivePct > 0) q.fiveHourUsd = Number((units / (fivePct / 100)).toFixed(2));
+    } else {
+      q.weeklyTokens = Math.round(units / (weeklyPct / 100));
+      if (fivePct > 0) q.fiveHourTokens = Math.round(units / (fivePct / 100));
+    }
+    cfg.quota[engine] = q;
+    saveFactoryConfig(cfg);
+    console.log(`Calibrado con ${last.phase} (${last.ts}): ${JSON.stringify(q)}`);
+    return;
+  }
+
+  // Default: rolling usage of the factory in the last 5h / 7 days
+  const runs = readRunsLog();
+  const now = Date.now();
+  console.log('Uso de la factoría (solo lo lanzado con factory, no tus sesiones manuales):\n');
+  for (const engine of ['claude', 'gemini']) {
+    const sum = (ms) =>
+      runs
+        .filter((r) => engineOf(r.agent) === engine && now - Date.parse(r.ts) <= ms)
+        .reduce((acc, r) => acc + quotaUnits(engine, r.usage), 0);
+    const w = sum(7 * 24 * 3600 * 1000);
+    const f = sum(5 * 3600 * 1000);
+    const q = cfg.quota[engine] || {};
+    const unit = engine === 'claude' ? 'USD-eq' : 'tokens';
+    const wCap = engine === 'claude' ? q.weeklyUsd : q.weeklyTokens;
+    const fCap = engine === 'claude' ? q.fiveHourUsd : q.fiveHourTokens;
+    const fmt = (v) => (engine === 'claude' ? `$${v.toFixed(2)}` : formatTokenShort(v));
+    console.log(
+      `  ${engine.padEnd(7)} 7 días: ${fmt(w)} ${unit}${wCap ? ` (~${((w / wCap) * 100).toFixed(1)}% semanal)` : ''} · 5h: ${fmt(f)}${
+        fCap ? ` (~${((f / fCap) * 100).toFixed(1)}% de 5h)` : ''
+      }${!wCap && !fCap ? '  [sin calibrar]' : ''}`
+    );
+  }
+  console.log('\nCalibra con: factory quota calibrate claude <%> [--5h <%>]  (mira /usage antes y después de una fase)');
+}
+
+function runStreamingAgent(cmd, args, stdinText, engineKind) {
+  return new Promise((resolve) => {
+    const spec = resolveSpawnSpec(cmd, args);
+    const child = spawn(spec.cmd, spec.args, {
+      env: SANITIZED_ENV,
+      shell: spec.shell,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    if (stdinText !== null && stdinText !== undefined) {
+      child.stdin.write(stdinText);
+    }
+    child.stdin.end();
+
+    let buffer = '';
+    let emittedText = false;
+    let agyTextBuf = '';
+    let collectedText = '';
+    LAST_AGENT_TEXT = '';
+    const seenAgySteps = new Set();
+    const flushAgyText = () => {
+      const s = lastMeaningfulSentence(agyTextBuf);
+      if (s) liveActivity('say', s);
+      agyTextBuf = '';
+    };
+    const usage = {
+      inputTokens: 0,
+      outputTokens: 0,
+      thinkingTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreateTokens: 0,
+      totalTokens: 0,
+      costUsd: null,
+      turns: 0,
+    };
+
+    const handleLine = (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let obj;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        process.stdout.write(`${line}\n`);
+        return;
+      }
+
+      if (engineKind === 'agy') {
+        if (obj.event === 'step_update' && obj.step_update) {
+          const su = obj.step_update;
+          if (su.text_delta) {
+            emittedText = true;
+            agyTextBuf += su.text_delta;
+            collectedText += su.text_delta;
+            process.stdout.write(su.text_delta);
+          } else if (su.step_type && su.step_type !== 'agent_response' && su.step_type !== 'user_input' && su.state === 'ACTIVE') {
+            const stepKey = `${su.step_index ?? ''}:${su.tool_name || su.step_type}`;
+            if (!seenAgySteps.has(stepKey)) {
+              seenAgySteps.add(stepKey);
+              flushAgyText();
+              const toolName = su.tool_name || (su.tool_info && su.tool_info.name) || su.step_type;
+              const h = humanizeTool(toolName, su.tool_info && su.tool_info.parameters);
+              process.stdout.write(`\n${h.icon} ${h.text}\n`);
+              liveActivity(h.kind, h.text);
+            }
+          }
+          if (su.usage && su.state === 'DONE') {
+            usage.inputTokens = Math.max(usage.inputTokens, Number(su.usage.input_tokens || 0));
+            usage.outputTokens = Math.max(usage.outputTokens, Number(su.usage.output_tokens || 0));
+            usage.thinkingTokens = Math.max(usage.thinkingTokens, Number(su.usage.thinking_tokens || 0));
+            usage.cacheReadTokens = Math.max(usage.cacheReadTokens, Number(su.usage.cache_read_tokens || 0));
+            usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + usage.thinkingTokens;
+          }
+          return;
+        }
+        if (obj.event === 'result' && obj.result) {
+          const r = obj.result;
+          flushAgyText();
+          if (r.response) {
+            collectedText = String(r.response);
+            if (!emittedText) {
+              emittedText = true;
+              process.stdout.write(collectedText);
+              const s = lastMeaningfulSentence(collectedText);
+              if (s) liveActivity('say', s);
+            }
+          }
+          if (r.usage) {
+            usage.inputTokens = Number(r.usage.input_tokens || usage.inputTokens || 0);
+            usage.outputTokens = Number(r.usage.output_tokens || usage.outputTokens || 0);
+            usage.thinkingTokens = Number(r.usage.thinking_tokens || usage.thinkingTokens || 0);
+            usage.cacheReadTokens = Number(r.usage.cache_read_tokens || usage.cacheReadTokens || 0);
+            usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + usage.thinkingTokens;
+          }
+          if (typeof r.num_turns === 'number') usage.turns = r.num_turns;
+          return;
+        }
+        return;
+      }
+
+      // Claude stream-json
+      if (obj.type === 'assistant' && obj.message && Array.isArray(obj.message.content)) {
+        for (const block of obj.message.content) {
+          if (block.type === 'text' && block.text) {
+            emittedText = true;
+            collectedText = `${collectedText ? `${collectedText}\n` : ''}${block.text}`;
+            process.stdout.write(`\n💬 ${block.text}\n`);
+            const s = lastMeaningfulSentence(block.text);
+            if (s) liveActivity('say', s);
+          } else if (block.type === 'tool_use') {
+            const h = humanizeTool(block.name, block.input);
+            process.stdout.write(`${h.icon} ${h.text}\n`);
+            liveActivity(h.kind, h.text);
+          }
+        }
+        return;
+      }
+      if (obj.type === 'content_block_delta' && obj.delta && obj.delta.type === 'text_delta' && obj.delta.text) {
+        emittedText = true;
+        process.stdout.write(obj.delta.text);
+        return;
+      }
+      if (obj.type === 'result') {
+        if (obj.result) {
+          collectedText = String(obj.result);
+          if (!emittedText) {
+            emittedText = true;
+            process.stdout.write(`${collectedText}\n`);
+          }
+        }
+        if (obj.usage) {
+          usage.inputTokens = Number(obj.usage.input_tokens || 0);
+          usage.cacheReadTokens = Number(obj.usage.cache_read_input_tokens || 0);
+          usage.cacheCreateTokens = Number(obj.usage.cache_creation_input_tokens || 0);
+          usage.outputTokens = Number(obj.usage.output_tokens || 0);
+          usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreateTokens + usage.outputTokens;
+        }
+        if (typeof obj.total_cost_usd === 'number') usage.costUsd = Number(obj.total_cost_usd.toFixed(4));
+        if (typeof obj.num_turns === 'number') usage.turns = obj.num_turns;
+      }
+    };
+
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const l of lines) handleLine(l);
+    });
+
+    child.stderr.on('data', (chunk) => {
+      process.stderr.write(chunk.toString('utf8'));
+    });
+
+    child.on('error', (err) => {
+      console.error(`Error ejecutando ${cmd}: ${err.message}`);
+      LAST_RUN_USAGE = usage;
+      resolve(1);
+    });
+
+    child.on('close', (code) => {
+      if (buffer.trim()) handleLine(buffer);
+      if (emittedText) process.stdout.write('\n');
+      LAST_AGENT_TEXT = collectedText;
+      LAST_RUN_USAGE = usage;
+      resolve(typeof code === 'number' ? code : 0);
+    });
+  });
+}
+
+async function invokeGeminiPrint(mode, promptText) {
   if (commandExists('agy')) {
-    const args = ['--dangerously-skip-permissions'];
+    const args = [];
     if (mode) args.push('--mode', mode);
     if (EFFORT) args.push('--effort', EFFORT);
-    if (Buffer.byteLength(promptText, 'utf8') > 150000 || IS_WIN) {
-      args.push('-p');
-      runInteractiveOrPipe('agy', args, promptText);
+    args.push('--output-format', 'stream-json');
+
+    let tmpPromptFile = null;
+    if (Buffer.byteLength(promptText, 'utf8') > 22000) {
+      fs.mkdirSync(path.join('docs', 'factory'), { recursive: true });
+      tmpPromptFile = path.join('docs', 'factory', '.factory-prompt.tmp.md');
+      fs.writeFileSync(tmpPromptFile, promptText, 'utf8');
+      args.push('-p', `Lee y ejecuta estrictamente todas las instrucciones contenidas en ${tmpPromptFile.replace(/\\/g, '/')}. No modifiques ese archivo temporal.`);
     } else {
       args.push('-p', promptText);
-      runInteractiveOrPipe('agy', args);
     }
-    return;
+
+    try {
+      const code = await runStreamingAgent('agy', args, null, 'agy');
+      if (code !== 0) process.exit(code);
+      return code;
+    } finally {
+      if (tmpPromptFile && fs.existsSync(tmpPromptFile)) {
+        try { fs.unlinkSync(tmpPromptFile); } catch { /* ignore */ }
+      }
+    }
   }
   if (commandExists('gemini')) {
     const dir = EFFORT ? `${effortDirective(EFFORT)}\n\n` : '';
     const finalPrompt = `${dir}${promptText}`;
-    runInteractiveOrPipe('gemini', ['-p', finalPrompt]);
-    return;
+    return runInteractiveOrPipe('gemini', ['-p', finalPrompt]);
   }
   console.error("Error: No se encontró 'agy' ni 'gemini' en el PATH.");
   process.exit(1);
 }
 
-function invokeClaudePhase(model, promptName, userText, extraArgs = []) {
+async function invokeClaudePhase(model, promptName, userText, extraArgs = []) {
   if (!commandExists('claude')) {
     console.error("Error: No se encontró el CLI 'claude' en el PATH.");
     process.exit(1);
   }
   const sysPrompt = requirePrompt(promptName);
   fs.mkdirSync(path.join('docs', 'factory'), { recursive: true });
-  const args = ['--model', model];
+  const args = [
+    '--model',
+    model,
+    '-p',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--permission-mode',
+    'acceptEdits',
+    '--allowedTools',
+    'Read,Edit,Write,Bash,Glob,Grep',
+  ];
   if (EFFORT) args.push('--effort', EFFORT);
   args.push(...extraArgs);
+  args.push('--append-system-prompt', sysPrompt);
   const finalUser = userText || 'Ejecuta estrictamente las instrucciones del sistema sobre el repositorio actual.';
-  args.push('--append-system-prompt', sysPrompt, finalUser);
-  runInteractiveOrPipe('claude', args);
+  const code = await runStreamingAgent('claude', args, finalUser, 'claude');
+  if (code !== 0) process.exit(code);
+  return code;
 }
 
-function invokeClaudePrint(model, promptName, stdinPayload, readOnly = false) {
+async function invokeClaudePrint(model, promptName, stdinPayload, readOnly = false) {
   if (!commandExists('claude')) {
     console.error("Error: No se encontró el CLI 'claude' en el PATH.");
     process.exit(1);
   }
   const sysPrompt = requirePrompt(promptName);
-  const args = ['--model', model, '-p'];
+  const args = ['--model', model, '-p', '--output-format', 'stream-json', '--verbose'];
   if (EFFORT) args.push('--effort', EFFORT);
   if (readOnly) {
-    args.push('--allowedTools', 'Read,Glob,Grep');
+    args.push('--allowedTools', 'Read,Glob,Grep', '--disallowedTools', 'Bash,Edit,Write,NotebookEdit');
+  } else {
+    args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Edit,Write,Bash,Glob,Grep');
   }
   args.push('--append-system-prompt', sysPrompt);
-  runInteractiveOrPipe('claude', args, stdinPayload);
+  const code = await runStreamingAgent('claude', args, stdinPayload, 'claude');
+  if (code !== 0) process.exit(code);
+  return code;
 }
 
 function writeIfNeeded(relTarget, force, content) {
@@ -523,20 +1246,299 @@ function parsePhaseFlags(args, defaultAgent = 'gemini') {
   return { agent, notes: notes.join(' ').trim() };
 }
 
-function invokeGeminiPhase(promptName, userText) {
+async function invokeGeminiPhase(promptName, userText, mode = 'auto') {
   const instructions = requirePrompt(promptName);
   fs.mkdirSync(path.join('docs', 'factory'), { recursive: true });
   const full = userText
     ? `${instructions}\n\n---\n\n## Solicitud / Notas del Usuario\n${userText}\n`
     : instructions;
-  invokeGeminiPrint('accept-edits', full);
+  return invokeGeminiPrint(mode, full);
 }
 
-function runBuildPhase(defaultAgent, args) {
+function isSpecReady() {
+  if (!fs.existsSync('docs/factory/spec.md')) return false;
+  const spec = fs.readFileSync('docs/factory/spec.md', 'utf8').trim();
+  if (!spec) return false;
+  if (spec.includes('<!-- Flujo de datos') && spec.includes('<!-- Firmas, endpoints') && spec.length < 750) return false;
+  return true;
+}
+
+function validateSpecHandoff(force = false) {
   if (!fs.existsSync('docs/factory/spec.md')) {
-    console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
+    console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec-plan "<descripción>"');
     process.exit(1);
   }
+  if (force) return;
+  const spec = fs.readFileSync('docs/factory/spec.md', 'utf8');
+  const trimmed = spec.trim();
+  if (
+    !trimmed ||
+    (trimmed.includes('<!-- Flujo de datos') && trimmed.includes('<!-- Firmas, endpoints') && trimmed.length < 750)
+  ) {
+    console.error('[Handoff bloqueado] docs/factory/spec.md aún tiene la plantilla vacía. Genera la spec antes de gastar tokens en Build (o usa --force).');
+    process.exit(1);
+  }
+  const hasOpenQuestions = /^##\s*(Preguntas Cr[ií]ticas Abiertas|Open Questions)/im.test(spec);
+  if (hasOpenQuestions) {
+    console.error('[Handoff bloqueado] docs/factory/spec.md contiene preguntas abiertas sin resolver. Responde/elimina esa sección antes de Build (o usa --force).');
+    process.exit(1);
+  }
+}
+
+function detectVerifyCommand(cwd = process.cwd()) {
+  const pkgPath = path.join(cwd, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const scripts = (pkg && pkg.scripts) || {};
+      if (scripts.build && scripts.test && !String(scripts.test).includes('no test specified')) {
+        return { cmd: 'npm', args: ['run', 'build'], label: 'npm run build' };
+      }
+      if (scripts.build) return { cmd: 'npm', args: ['run', 'build'], label: 'npm run build' };
+      if (scripts.test && !String(scripts.test).includes('no test specified')) {
+        return { cmd: 'npm', args: ['test'], label: 'npm test' };
+      }
+    } catch {
+      // Fall through
+    }
+  }
+  if (fs.existsSync(path.join(cwd, 'Cargo.toml'))) return { cmd: 'cargo', args: ['test'], label: 'cargo test' };
+  if (fs.existsSync(path.join(cwd, 'go.mod'))) return { cmd: 'go', args: ['test', './...'], label: 'go test ./...' };
+  if (fs.existsSync(path.join(cwd, 'pyproject.toml')) || fs.existsSync(path.join(cwd, 'pytest.ini'))) {
+    return { cmd: 'pytest', args: [], label: 'pytest' };
+  }
+  return null;
+}
+
+function runVerifyGate() {
+  const detected = detectVerifyCommand(process.cwd());
+  if (!detected) {
+    console.log('[Verify Gate] No se detectó comando automático de build/test en este repo (omitido).');
+    return { ok: true, skipped: true, output: '' };
+  }
+  console.log(`\n[Verify Gate] Ejecutando verificación determinista: ${detected.label} ...`);
+  liveNodeStart('verify', 'deterministic');
+  liveActivity('test', `Probando: ${detected.label}`, true);
+  const spec = resolveSpawnSpec(detected.cmd, detected.args);
+  const t0 = Date.now();
+  const res = spawnSync(spec.cmd, spec.args, {
+    env: SANITIZED_ENV,
+    shell: spec.shell,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+  if (combined) console.log(combined);
+  const code = typeof res.status === 'number' ? res.status : 1;
+  const verifySec = Number(((Date.now() - t0) / 1000).toFixed(1));
+  appendRunLog({
+    phase: 'verify',
+    agent: 'deterministic',
+    effort: '-',
+    durationSec: verifySec,
+    exitCode: code,
+  });
+  liveNodeEnd('verify', 'deterministic', code === 0, verifySec, null);
+  if (code === 0) {
+    console.log(`[Verify Gate] OK (${detected.label})`);
+    return { ok: true, skipped: false, output: combined };
+  }
+  console.error(`[Verify Gate] FALLO con código ${code} (${detected.label})`);
+  return { ok: false, skipped: false, output: combined.slice(-4000) };
+}
+
+function cmdPreset(args) {
+  const cfg = loadFactoryConfig();
+  const target = args[0];
+  if (!target) {
+    console.log(`Patrón activo: ${cfg.preset}\n`);
+    for (const p of Object.values(FACTORY_PRESETS)) {
+      const mark = p.id === cfg.preset ? '*' : ' ';
+      console.log(`  ${mark} ${p.id.padEnd(14)} ${p.name} (Spec: ${p.phaseAgents.spec}, Build: ${p.phaseAgents.build}, Audit: ${p.phaseAgents.audit})`);
+    }
+    return;
+  }
+  if (!FACTORY_PRESETS[target]) {
+    console.error(`Error: Patrón desconocido '${target}'. Usa: ${Object.keys(FACTORY_PRESETS).join(', ')}`);
+    process.exit(1);
+  }
+  const chosen = FACTORY_PRESETS[target];
+  saveFactoryConfig({
+    ...cfg,
+    preset: chosen.id,
+    phaseAgents: { ...chosen.phaseAgents },
+    phaseEfforts: { ...chosen.phaseEfforts },
+  });
+  console.log(`Patrón actualizado a '${chosen.id}' (${chosen.name}).`);
+}
+
+async function runTrackedPhase(phase, agent, fn) {
+  const prevEffort = EFFORT;
+  if (!EFFORT) EFFORT = getConfiguredEffort(phase);
+  LAST_RUN_USAGE = null;
+  LAST_AGENT_TEXT = '';
+  const t0 = Date.now();
+  let code = 0;
+  liveNodeStart(phase, agent);
+  try {
+    const ret = await fn();
+    if (typeof ret === 'number') code = ret;
+  } catch (err) {
+    code = 1;
+    const failSec = Number(((Date.now() - t0) / 1000).toFixed(1));
+    if (LIVE) {
+      LIVE.status = 'failed';
+      LIVE.blocker = { phase, agent, reason: err?.message || 'Error inesperado en la ejecución', detail: '', ts: new Date().toISOString() };
+    }
+    liveNodeEnd(phase, agent, 'failed', failSec, LAST_RUN_USAGE);
+    appendRunLog({
+      phase,
+      agent,
+      effort: EFFORT || 'medium',
+      durationSec: failSec,
+      exitCode: code,
+      usage: LAST_RUN_USAGE,
+    });
+    EFFORT = prevEffort;
+    throw err;
+  }
+  const durationSec = Number(((Date.now() - t0) / 1000).toFixed(1));
+  const u = LAST_RUN_USAGE;
+  const engine = engineOf(agent);
+  const qp = engine ? quotaPct(engine, u) : { weekly: null, fiveHour: null };
+  const blocker = code === 0 ? detectPhaseBlocker(phase, LAST_AGENT_TEXT) : null;
+  const finalStatus = blocker ? 'blocked' : code === 0 ? 'done' : 'failed';
+  if (blocker) code = 2;
+
+  if (LIVE) {
+    if (blocker) {
+      LIVE.status = 'blocked';
+      LIVE.blocker = { ...blocker, agent, ts: new Date().toISOString() };
+    } else if (code !== 0) {
+      LIVE.status = 'failed';
+      LIVE.blocker = { phase, agent, reason: `La fase ${phaseTitle(phase)} terminó con error (código ${code}).`, detail: summarizeAgentOutput(LAST_AGENT_TEXT), ts: new Date().toISOString() };
+    } else {
+      LIVE.summary = summarizeAgentOutput(LAST_AGENT_TEXT);
+    }
+  }
+
+  appendRunLog({
+    phase,
+    agent,
+    effort: EFFORT || 'medium',
+    durationSec,
+    exitCode: code,
+    blocked: Boolean(blocker),
+    blockerReason: blocker ? blocker.reason : undefined,
+    usage: u,
+    quota: qp,
+  });
+  liveNodeEnd(phase, agent, finalStatus, durationSec, u ? { ...u, quota: qp } : null);
+  if (blocker) {
+    console.error(`\n⚠️  [Factory BLOQUEADA en ${phaseTitle(phase)}] ${blocker.reason}\n`);
+  }
+  if (u && (u.totalTokens > 0 || u.inputTokens > 0 || u.outputTokens > 0)) {
+    const cachePart = u.cacheReadTokens ? ` (cache: ${formatTokenShort(u.cacheReadTokens)})` : '';
+    const thinkPart = u.thinkingTokens ? ` · think: ${formatTokenShort(u.thinkingTokens)}` : '';
+    const costPart = typeof u.costUsd === 'number' ? ` · ~$${u.costUsd}` : '';
+    console.log(
+      `\n[Factory Telemetry] ${phase} · ${agent} (${EFFORT || 'medium'}) · ${durationSec}s · in: ${formatTokenShort(
+        u.inputTokens
+      )}${cachePart} · out: ${formatTokenShort(u.outputTokens)}${thinkPart} · total: ${formatTokenShort(u.totalTokens)}${costPart}${quotaLabel(engine, u)}`
+    );
+  }
+  EFFORT = prevEffort;
+  return code;
+}
+
+async function cmdAutopilot(args) {
+  let maxRounds = loadFactoryConfig().autopilot?.maxRounds || 2;
+  const noteParts = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--max-rounds' && i + 1 < args.length) {
+      maxRounds = Math.max(1, Math.min(4, Number(args[i + 1]) || 2));
+      i += 1;
+    } else if (args[i] === '--effort' && i + 1 < args.length) {
+      EFFORT = normalizeEffort(args[i + 1]);
+      i += 1;
+    } else if (args[i].startsWith('--effort=')) {
+      EFFORT = normalizeEffort(args[i].slice('--effort='.length));
+    } else {
+      noteParts.push(args[i]);
+    }
+  }
+  const userNote = noteParts.join(' ').trim();
+  const cfg = loadFactoryConfig();
+
+  if (!isSpecReady()) {
+    const hasIntent = fs.existsSync('docs/factory/intent.md') && fs.readFileSync('docs/factory/intent.md', 'utf8').trim().length > 250;
+    if (userNote || hasIntent) {
+      if (LIVE) LIVE.nodes = {};
+      const specAgent = cfg.phaseAgents.spec || 'opus';
+      console.log(`\n=== [Autopilot 0/3] Spec + Plan (${specAgent}) ===`);
+      const combinedNote = `${userNote || 'Lee docs/factory/intent.md y el repositorio actual.'}\n\nMODO EXPRESS (1 sola pasada): Además de escribir docs/factory/intent.md y docs/factory/spec.md, genera también docs/factory/plan.md con las tareas atómicas "- [ ] Tarea N: ..." listas para ejecutar con factory build. No dejes preguntas abiertas sin resolver en spec.md; toma decisiones razonables y documéntalas.`;
+      await runTrackedPhase('spec-plan', specAgent, async () => {
+        if (specAgent === 'gemini') await invokeGeminiPhase('triage-gemini.md', combinedNote);
+        else await invokeClaudePhase(specAgent, 'triage-gemini.md', combinedNote);
+      });
+    }
+  }
+
+  validateSpecHandoff(false);
+
+  const planPath = path.join('docs', 'factory', 'plan.md');
+  const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+  const hasRealTasks = /^\s*[-*]\s*\[\s\]\s+/m.test(planText) && !planText.includes('Triaje y especificación (`factory spec');
+
+  if (!hasRealTasks) {
+    const planAgent = cfg.phaseAgents.plan || 'gemini';
+    console.log(`\n=== [Autopilot 1/3] Plan Atómico (${planAgent}) ===`);
+    await runTrackedPhase('plan', planAgent, async () => {
+      if (planAgent === 'gemini') await invokeGeminiPhase('plan-atomic.md', '');
+      else await invokeClaudePhase(planAgent, 'plan-atomic.md', 'Lee docs/factory/spec.md y genera docs/factory/plan.md en tareas atómicas.');
+    });
+  }
+
+  const buildAgent = cfg.phaseAgents.build || 'gemini';
+  console.log(`\n=== [Autopilot 2/3] Build --all (${buildAgent}) ===`);
+  const buildCode = await runTrackedPhase('build', buildAgent, async () => {
+    await runBuildPhase(buildAgent, ['--all', '--force']);
+  });
+  if (buildCode !== 0) {
+    console.error(`\n[Autopilot DETENIDO] Build requiere tu intervención (código ${buildCode}).`);
+    process.exit(buildCode);
+  }
+
+  // Deterministic Verification Gate with hard cap against infinite fix loops (Slide 05 & 06)
+  let verify = runVerifyGate();
+  let round = 1;
+  while (!verify.ok && round <= maxRounds) {
+    console.log(`\n=== [Autopilot Fix Ronda ${round}/${maxRounds}] (${buildAgent}) ===`);
+    const fixNote = `El gate determinista de build/tests falló. Corrige únicamente estos errores sin alterar la spec:\n\n${verify.output}`;
+    await runTrackedPhase('build-fix', buildAgent, async () => {
+      await runBuildPhase(buildAgent, ['--all', '--force', fixNote]);
+    });
+    verify = runVerifyGate();
+    round += 1;
+  }
+
+  if (!verify.ok) {
+    console.error(`\n[Autopilot DETENIDO] El gate de build/tests siguió fallando tras ${maxRounds} rondas. Escalando a revisión humana sin gastar cuota en Audit.`);
+    process.exit(1);
+  }
+
+  const auditAgent = cfg.phaseAgents.audit || 'opus';
+  console.log(`\n=== [Autopilot 3/3] Audit independiente (${auditAgent} · solo lectura) ===`);
+  await runTrackedPhase('audit', auditAgent, async () => {
+    await cmdAudit(['--agent', auditAgent]);
+  });
+
+  console.log('\n=== [Autopilot] Completado. Revisa el dictamen y haz merge cuando des tu OK. ===');
+}
+
+async function runBuildPhase(defaultAgent, args) {
+  const forceHandoff = args.includes('--force');
+  validateSpecHandoff(forceHandoff);
 
   let agent = defaultAgent;
   let runAll = false;
@@ -545,7 +1547,9 @@ function runBuildPhase(defaultAgent, args) {
 
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
-    if (a === '--agent') {
+    if (a === '--force') {
+      continue;
+    } else if (a === '--agent') {
       i += 1;
       if (i >= args.length) {
         console.error('Error: --agent requiere un valor (gemini|sonnet|opus).');
@@ -585,18 +1589,15 @@ function runBuildPhase(defaultAgent, args) {
     fs.mkdirSync(path.join('docs', 'factory'), { recursive: true });
     const extra = geminiNotes.length ? `\n\nNotas adicionales: ${geminiNotes.join(' ')}` : '';
     const full = `${sysPrompt}\n\n---\n\n## Instrucción de Ejecución\n${userPrompt}${extra}\n`;
-    invokeGeminiPrint('accept-edits', full);
-    return;
+    return invokeGeminiPrint('auto', full);
   }
 
   if (!commandExists('claude')) {
     console.error("Error: No se encontró el CLI 'claude' en el PATH.");
     process.exit(1);
   }
-  const claudeArgs = ['--model', agent, '--append-system-prompt', sysPrompt, ...passArgs];
-  if (EFFORT) claudeArgs.push('--effort', EFFORT);
-  claudeArgs.push(userPrompt);
-  runInteractiveOrPipe('claude', claudeArgs);
+  const extraUser = geminiNotes.length ? `${userPrompt}\n\nNotas adicionales: ${geminiNotes.join(' ')}` : userPrompt;
+  return invokeClaudePhase(agent, 'build-claude.md', extraUser);
 }
 
 function runGitCapture(gitArgs, allowExit1 = false) {
@@ -615,9 +1616,8 @@ function runGitCapture(gitArgs, allowExit1 = false) {
   }
 }
 
-function cmdAudit(args) {
-  const { agent, notes } = parsePhaseFlags(args, getConfiguredPhaseAgent('audit', 'opus'));
-  applyConfiguredPhaseEffort('audit');
+async function cmdAudit(args) {
+  const { agent, notes } = parsePhaseFlags(args, getConfiguredAgent('audit', 'opus'));
   try {
     runGitCapture(['rev-parse', '--is-inside-work-tree']);
   } catch {
@@ -638,15 +1638,33 @@ function cmdAudit(args) {
 
   let trackedDiff = '';
   if (hasHead) {
-    trackedDiff = runGitCapture(['diff', 'HEAD']);
+    let diffBase = 'HEAD';
+    for (const candidate of ['origin/main', 'main', 'origin/master', 'master']) {
+      try {
+        const mb = runGitCapture(['merge-base', candidate, 'HEAD']).trim();
+        const headSha = runGitCapture(['rev-parse', 'HEAD']).trim();
+        if (mb && mb !== headSha) {
+          diffBase = mb;
+          console.log(`[Audit] Auditando rama completa desde merge-base ${mb.slice(0, 8)} (${candidate}) + working tree.`);
+          break;
+        }
+      } catch {
+        // Candidate branch not found
+      }
+    }
+    trackedDiff = runGitCapture(['diff', diffBase, '--', '.', ':!docs/factory/', ':!GEMINI.md', ':!CLAUDE.md', ':!.claude/settings.json']);
   } else {
-    trackedDiff = [runGitCapture(['diff', '--cached']), runGitCapture(['diff'])].filter(Boolean).join('\n');
+    trackedDiff = [
+      runGitCapture(['diff', '--cached', '--', '.', ':!docs/factory/', ':!GEMINI.md', ':!CLAUDE.md', ':!.claude/settings.json']),
+      runGitCapture(['diff', '--', '.', ':!docs/factory/', ':!GEMINI.md', ':!CLAUDE.md', ':!.claude/settings.json']),
+    ].filter(Boolean).join('\n');
   }
 
   let untrackedDiff = '';
   const untrackedRaw = runGitCapture(['ls-files', '--others', '--exclude-standard', '-z']);
   if (untrackedRaw) {
     for (const file of untrackedRaw.split('\0').filter(Boolean)) {
+      if (file.startsWith('docs/factory/') || file === 'GEMINI.md' || file === 'CLAUDE.md' || file === '.claude/settings.json') continue;
       try {
         const d = runGitCapture(['diff', '--no-index', '--', '/dev/null', file], true);
         if (d) untrackedDiff += `${d}\n`;
@@ -668,11 +1686,10 @@ function cmdAudit(args) {
 
   if (agent === 'gemini') {
     const instructions = requirePrompt('audit-gemini.md');
-    invokeGeminiPrint('plan', `${instructions}\n\n---\n\n${diffPayload}`);
-    return;
+    return invokeGeminiPrint('plan', `${instructions}\n\n---\n\n${diffPayload}`);
   }
 
-  invokeClaudePrint(agent, 'audit-gemini.md', `Audita estrictamente el siguiente Git Diff contra docs/factory/spec.md:\n\n${diffPayload}`, true);
+  return invokeClaudePrint(agent, 'audit-gemini.md', `Audita estrictamente el siguiente Git Diff contra docs/factory/spec.md:\n\n${diffPayload}`, true);
 }
 
 function slugifyWorktreeName(raw) {
@@ -932,37 +1949,55 @@ async function main() {
   const subcmd = argv[idx];
   const rest = argv.slice(idx + 1);
 
+  const LIVE_PHASES = ['discover', 'spec', 'spec-plan', 'plan', 'test-gen', 'build', 'build-pro', 'verify', 'qa', 'audit', 'autopilot'];
+  if (LIVE_PHASES.includes(subcmd)) {
+    liveBegin(subcmd);
+    process.on('exit', (c) => liveEnd(typeof c === 'number' ? c : 0));
+    process.on('SIGINT', () => process.exit(130));
+  }
+
   switch (subcmd) {
+    case 'quota':
+      cmdQuota(rest);
+      break;
     case 'init':
       cmdInit(rest);
       break;
     case 'discover': {
-      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('discover', 'gemini'));
-      applyConfiguredPhaseEffort('discover');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('discover', 'gemini'));
       if (!notes) {
         console.error('Error: Indica la idea inicial. Ejemplo: factory discover "Sistema de pagos"');
         process.exit(1);
       }
-      if (agent === 'gemini') {
-        invokeGeminiPhase('discover-gemini.md', notes);
-      } else {
-        invokeClaudePhase(agent, 'discover-gemini.md', notes);
-      }
+      await runTrackedPhase('discover', agent, async () => {
+        if (agent === 'gemini') await invokeGeminiPhase('discover-gemini.md', notes);
+        else await invokeClaudePhase(agent, 'discover-gemini.md', notes);
+      });
       break;
     }
     case 'spec': {
-      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('spec', 'opus'));
-      applyConfiguredPhaseEffort('spec');
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('spec', 'opus'));
       if (!notes && !fs.existsSync('docs/factory/intent.md')) {
         console.error('Error: Debes indicar una descripción. Ejemplo: factory spec "Añadir login OAuth"');
         process.exit(1);
       }
-      if (agent === 'gemini') {
-        invokeGeminiPhase('triage-gemini.md', notes);
-      } else {
-        const msg = notes || 'Lee docs/factory/intent.md y el repositorio actual para generar docs/factory/spec.md.';
-        invokeClaudePhase(agent, 'triage-gemini.md', msg);
+      await runTrackedPhase('spec', agent, async () => {
+        if (agent === 'gemini') await invokeGeminiPhase('triage-gemini.md', notes);
+        else await invokeClaudePhase(agent, 'triage-gemini.md', notes || 'Lee docs/factory/intent.md y genera docs/factory/spec.md.');
+      });
+      break;
+    }
+    case 'spec-plan': {
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('spec', 'opus'));
+      if (!notes && !fs.existsSync('docs/factory/intent.md')) {
+        console.error('Error: Debes indicar una descripción. Ejemplo: factory spec-plan "Añadir filtro por fecha"');
+        process.exit(1);
       }
+      const combinedNote = `${notes || 'Lee docs/factory/intent.md y el repositorio actual.'}\n\nMODO EXPRESS (1 sola pasada): Además de escribir docs/factory/intent.md y docs/factory/spec.md, genera también docs/factory/plan.md con las tareas atómicas "- [ ] Tarea N: ..." listas para ejecutar con factory build. No dejes preguntas abiertas sin resolver en spec.md; toma decisiones razonables y documéntalas.`;
+      await runTrackedPhase('spec-plan', agent, async () => {
+        if (agent === 'gemini') await invokeGeminiPhase('triage-gemini.md', combinedNote);
+        else await invokeClaudePhase(agent, 'triage-gemini.md', combinedNote);
+      });
       break;
     }
     case 'plan': {
@@ -970,16 +2005,17 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('plan', 'gemini'));
-      applyConfiguredPhaseEffort('plan');
-      if (agent === 'gemini') {
-        invokeGeminiPhase('plan-atomic.md', notes);
-      } else {
-        const msg = notes
-          ? `Lee docs/factory/spec.md y genera docs/factory/plan.md siguiendo estrictamente el formato atómico.\n\nNotas adicionales: ${notes}`
-          : 'Lee docs/factory/spec.md y genera docs/factory/plan.md siguiendo estrictamente el formato atómico.';
-        invokeClaudePhase(agent, 'plan-atomic.md', msg);
-      }
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('plan', 'gemini'));
+      await runTrackedPhase('plan', agent, async () => {
+        if (agent === 'gemini') {
+          await invokeGeminiPhase('plan-atomic.md', notes);
+        } else {
+          const msg = notes
+            ? `Lee docs/factory/spec.md y genera docs/factory/plan.md siguiendo estrictamente el formato atómico.\n\nNotas adicionales: ${notes}`
+            : 'Lee docs/factory/spec.md y genera docs/factory/plan.md siguiendo estrictamente el formato atómico.';
+          await invokeClaudePhase(agent, 'plan-atomic.md', msg);
+        }
+      });
       break;
     }
     case 'test-gen': {
@@ -987,45 +2023,63 @@ async function main() {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero: factory spec "<descripción>"');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('test-gen', 'gemini'));
-      applyConfiguredPhaseEffort('test-gen');
-      if (agent === 'gemini') {
-        invokeGeminiPhase('testgen-gemini.md', notes);
-      } else {
-        const msg = notes
-          ? `Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.\n\nNotas adicionales: ${notes}`
-          : 'Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.';
-        invokeClaudePhase(agent, 'testgen-gemini.md', msg);
-      }
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('test-gen', 'gemini'));
+      await runTrackedPhase('test-gen', agent, async () => {
+        if (agent === 'gemini') {
+          await invokeGeminiPhase('testgen-gemini.md', notes);
+        } else {
+          const msg = notes
+            ? `Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.\n\nNotas adicionales: ${notes}`
+            : 'Lee docs/factory/spec.md y docs/factory/plan.md y genera únicamente los tests TDD en rojo.';
+          await invokeClaudePhase(agent, 'testgen-gemini.md', msg);
+        }
+      });
       break;
     }
-    case 'build':
-      applyConfiguredPhaseEffort('build');
-      runBuildPhase(getConfiguredPhaseAgent('build', 'gemini'), rest);
+    case 'build': {
+      const defBuild = getConfiguredAgent('build', 'gemini');
+      const exitCode = await runTrackedPhase('build', defBuild, async () => runBuildPhase(defBuild, rest));
+      if (exitCode !== 0) process.exit(exitCode);
       break;
-    case 'build-pro':
-      applyConfiguredPhaseEffort('build');
-      runBuildPhase('opus', rest);
+    }
+    case 'build-pro': {
+      const exitCode = await runTrackedPhase('build-pro', 'opus', async () => runBuildPhase('opus', rest));
+      if (exitCode !== 0) process.exit(exitCode);
       break;
+    }
+    case 'verify': {
+      const v = runVerifyGate();
+      if (!v.ok) process.exit(1);
+      break;
+    }
     case 'qa': {
       if (!fs.existsSync('docs/factory/spec.md')) {
         console.error('Error: No existe docs/factory/spec.md. Ejecuta primero las fases previas.');
         process.exit(1);
       }
-      const { agent, notes } = parsePhaseFlags(rest, getConfiguredPhaseAgent('qa', 'gemini'));
-      applyConfiguredPhaseEffort('qa');
-      if (agent === 'gemini') {
-        invokeGeminiPhase('qa-gemini.md', notes);
-      } else {
-        const msg = notes
-          ? `Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.\n\nNotas adicionales: ${notes}`
-          : 'Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.';
-        invokeClaudePhase(agent, 'qa-gemini.md', msg);
-      }
+      const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('qa', 'gemini'));
+      await runTrackedPhase('qa', agent, async () => {
+        if (agent === 'gemini') {
+          await invokeGeminiPhase('qa-gemini.md', notes);
+        } else {
+          const msg = notes
+            ? `Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.\n\nNotas adicionales: ${notes}`
+            : 'Lee GEMINI.md, docs/factory/spec.md y docs/factory/plan.md. Ejecuta pruebas funcionales reales y guarda el informe en docs/factory/qa-report.md.';
+          await invokeClaudePhase(agent, 'qa-gemini.md', msg);
+        }
+      });
       break;
     }
-    case 'audit':
-      cmdAudit(rest);
+    case 'audit': {
+      const defAudit = getConfiguredAgent('audit', 'opus');
+      await runTrackedPhase('audit', defAudit, async () => cmdAudit(rest));
+      break;
+    }
+    case 'autopilot':
+      await cmdAutopilot(rest);
+      break;
+    case 'preset':
+      cmdPreset(rest);
       break;
     case 'worktree':
     case 'wt':

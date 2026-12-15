@@ -29,7 +29,33 @@ Diseñado para trabajar mediante **suscripciones OAuth** (sin consumir claves de
 
 ---
 
-## Instalación en Windows (PowerShell nativo)
+## Instalación en Herdr (recomendado, 1 comando)
+
+Instala el CLI en `~/.ai-factory`, el panel nativo de **AI Software Factory**, el botón **`[Factory]`** junto a `Files` y el atajo **`Ctrl+Shift+Y`** en cualquier equipo:
+
+### Windows (PowerShell)
+```powershell
+git clone https://github.com/jjuanx/ai-software-factory.git "$HOME\.ai-factory"
+powershell -ExecutionPolicy Bypass -File "$HOME\.ai-factory\install-herdr.ps1"
+```
+
+### macOS / Linux
+```bash
+git clone https://github.com/jjuanx/ai-software-factory.git ~/.ai-factory
+bash ~/.ai-factory/install-herdr.sh
+```
+
+Tras instalar, abre **Herdr** y pulsa el botón **`[Factory]`** (arriba a la derecha, a la izquierda de `Files`) o **`Ctrl+Shift+Y`**.
+
+### Calibrar estimación de cuota semanal / 5h (opcional)
+```bash
+factory quota calibrate claude 4 --5h 18
+factory quota
+```
+
+---
+
+## Instalación solo CLI / Interfaz Web en Windows (PowerShell nativo)
 
 Abre **PowerShell** y ejecuta:
 
