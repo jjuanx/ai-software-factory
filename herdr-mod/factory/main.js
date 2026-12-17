@@ -14,6 +14,7 @@ import {
   home,
   readTextFile,
   props,
+  openOverlay,
   closeOverlay,
   notify,
   playSound,
@@ -204,9 +205,15 @@ const PIPELINE_NODES = [
 export default class FactoryMod extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
+    this.modalAlert = Boolean(_props?.modalAlert);
+    this.modalLive = _props?.live || null;
+    this.modalContext = _props?.modalAlert ? { folder: _props.folder || "", name: _props.name || "Proyecto", branch: _props.branch || "" } : null;
     this.promptText = "";
     this.inputFocused = false;
-    this.input = InputState.new({ value: "", placeholder: "Descripción para Spec+Plan / Discover o nota para Build…" });
+    this.input = InputState.new({
+      value: "",
+      placeholder: this.modalAlert ? "Escribe tu respuesta o indicación (opcional)…" : "Descripción para Spec+Plan / Discover o nota para Build…",
+    });
     this.input.on("change", (_e, cx) => {
       this.promptText = this.input.value();
       cx.notify();
@@ -252,7 +259,7 @@ export default class FactoryMod extends View {
     this.refreshInFlight = false;
     this.autoRefresh = localStorage.getItem("factory.autoRefresh") !== "false";
 
-    if (checking()) return;
+    if (checking() || this.modalAlert) return;
 
     this.refreshAll(cx);
     cx.timer.every(3000, (cx) => {
@@ -377,6 +384,7 @@ export default class FactoryMod extends View {
               level: "warning",
               action: { name: "mod.open", args: { name: "factory" } },
             });
+            this.openBlockerModal(nextLive, ctx);
           } else if (isFailed) {
             playSound("blocked");
             notify({
@@ -385,6 +393,7 @@ export default class FactoryMod extends View {
               level: "error",
               action: { name: "mod.open", args: { name: "factory" } },
             });
+            this.openBlockerModal(nextLive, ctx);
           } else if (nextLive.status === "done" || nextLive.exitCode === 0) {
             playSound("done");
             notify({
@@ -526,6 +535,24 @@ export default class FactoryMod extends View {
     cx.notify();
   }
 
+  openBlockerModal(live, ctx) {
+    openOverlay({
+      mod: "factory",
+      kind: "dialog",
+      modal: true,
+      key: "factory-blocker-modal",
+      width: 560,
+      height: 360,
+      props: {
+        modalAlert: true,
+        live,
+        folder: ctx.folder || "",
+        name: ctx.name || "Proyecto",
+        branch: ctx.branch || "",
+      },
+    });
+  }
+
   dockAsPane() {
     const overlayId = props()?.overlay;
     if (overlayId) closeOverlay(overlayId);
@@ -615,6 +642,138 @@ export default class FactoryMod extends View {
 
     const sectionTitle = (text) =>
       div().pt(8).pb(4).text_size(10.5).font_semibold().text_color(t.dim).child(text.toUpperCase());
+
+    // Centered Error / Blocker Modal Dialog
+    if (this.modalAlert || props()?.modalAlert) {
+      const mLive = this.modalLive || props()?.live || {};
+      const mCtx = this.modalContext || { folder: props()?.folder || ctx.folder, name: props()?.name || ctx.name, branch: props()?.branch || ctx.branch };
+      const isBlocked = mLive.status === "blocked" || mLive.exitCode === 2 || Boolean(mLive.blocker);
+      const phaseTarget = mLive.blocker?.phase || mLive.mode || "build";
+      const reasonText =
+        mLive.blocker?.reason ||
+        (isBlocked ? "La factoría se detuvo esperando tu intervención." : `La fase '${phaseTarget}' terminó con error (código ${mLive.exitCode ?? 1}).`);
+      const detailText = mLive.blocker?.detail || "";
+      const overlayId = props()?.overlay;
+
+      const dismissAndClose = () => {
+        if (mLive.runId) localStorage.setItem("factory.dismissedRun", mLive.runId);
+        if (overlayId) closeOverlay(overlayId);
+      };
+
+      const relaunchFromModal = (withReply, cx) => {
+        if (withReply && !this.promptText.trim()) {
+          notify({
+            title: "Escribe tu indicación",
+            body: "Escribe en el campo de texto qué debe hacer la factoría y vuelve a pulsar Responder.",
+            level: "info",
+          });
+          this.input.focus();
+          return;
+        }
+        if (mLive.runId) localStorage.setItem("factory.dismissedRun", mLive.runId);
+        const note = withReply ? this.promptText.trim() : "";
+        const cliArgs = [];
+        if (this.effort) cliArgs.push("--effort", this.effort);
+        cliArgs.push(phaseTarget);
+        if (phaseTarget === "build" && this.buildAll) cliArgs.push("--all");
+        if (note && !["verify", "init"].includes(phaseTarget)) cliArgs.push(note);
+        const argv = ["node", this.runnerPath, ...cliArgs];
+        if (overlayId) closeOverlay(overlayId);
+        if (mCtx.folder) {
+          run("tab.new", { name: `Factory · ${phaseTarget}`, folder: mCtx.folder, argv });
+        } else {
+          this.launchPhase(phaseTarget, cx);
+        }
+      };
+
+      return v_flex()
+        .id("factory-blocker-modal")
+        .track_focus(this.handle)
+        .on_key_down((e, cx) => this.onKey(e, cx))
+        .size_full()
+        .bg(t.popover)
+        .text_color(t.foreground)
+        .p(16)
+        .gap(10)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .pb(8)
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+              v_flex()
+                .gap(2)
+                .child(
+                  div()
+                    .text_size(15)
+                    .font_semibold()
+                    .text_color(t.blocked)
+                    .child(isBlocked ? `⚠️ Factory bloqueada en ${phaseTarget}` : `✕ Error en ${phaseTarget}`)
+                )
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .text_color(t.muted)
+                    .child(`${mCtx.name}${mCtx.branch ? ` · ${mCtx.branch}` : ""}`)
+                )
+            )
+            .child(pillBtn("modal-close-x", "Esc", false, () => dismissAndClose()))
+        )
+        .child(
+          v_flex()
+            .id("modal-body-scroll")
+            .flex_1()
+            .min_h(0)
+            .overflow_y_scrollbar()
+            .p(10)
+            .rounded(8)
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.blocked)
+            .gap(6)
+            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).whitespace_normal().child(reasonText))
+            .when(Boolean(detailText && detailText !== reasonText), (d) =>
+              d.child(div().text_size(11.5).text_color(t.muted).whitespace_normal().child(detailText))
+            )
+        )
+        .child(
+          Input.new(this.input)
+            .h(34)
+            .px(10)
+            .rounded(8)
+            .border_1()
+            .border_color(this.inputFocused ? t.accent : t.input)
+            .bg(t.background)
+            .text_size(12.5)
+            .text_color(t.foreground)
+        )
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(
+              h_flex()
+                .gap(6)
+                .child(pillBtn("modal-retry", `↻ Reintentar ${phaseTarget}`, true, (_e, cx) => relaunchFromModal(false, cx), t.blocked))
+                .child(pillBtn("modal-reply", "💬 Responder y reanudar", false, (_e, cx) => relaunchFromModal(true, cx)))
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .child(
+                  pillBtn("modal-open-panel", "Panel Factory", false, () => {
+                    if (overlayId) closeOverlay(overlayId);
+                    run("layout.show", { id: "panel" });
+                    run("layout.select", { stack: "panel-body", child: "factory" });
+                  })
+                )
+                .child(pillBtn("modal-dismiss", "Cerrar", false, () => dismissAndClose()))
+            )
+        );
+    }
 
     // Artifact Markdown Preview mode
     if (this.previewKey) {
