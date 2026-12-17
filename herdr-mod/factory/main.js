@@ -14,6 +14,8 @@ import {
   home,
   readTextFile,
   props,
+  shared,
+  setShared,
   openOverlay,
   closeOverlay,
   notify,
@@ -21,6 +23,8 @@ import {
   checking,
   window as appWindow,
 } from "herdr";
+
+const NOTIFIED_RUNS = new Set();
 
 function defaultCliPath() {
   return joinPath(home(), ".ai-factory", "bin", "factory-cli.js");
@@ -370,38 +374,45 @@ export default class FactoryMod extends View {
         this.artifacts = nextArtifacts;
         this.live = nextLive;
 
-        // Native notification + sound when a live run finishes or blocks
-        if (nextLive && !nextLive.active && nextLive.runId && nextLive.runId !== this.lastNotifiedRunId) {
-          this.lastNotifiedRunId = nextLive.runId;
-          localStorage.setItem("factory.lastNotifiedRun", nextLive.runId);
-          const isBlocked = nextLive.status === "blocked" || nextLive.exitCode === 2 || Boolean(nextLive.blocker);
-          const isFailed = !isBlocked && (nextLive.status === "failed" || (typeof nextLive.exitCode === "number" && nextLive.exitCode !== 0));
-          if (isBlocked) {
-            playSound("blocked");
-            notify({
-              title: "⚠️ Factory bloqueada — necesita tu acción",
-              body: nextLive.blocker?.reason || "Revisa el motivo y responde o reintenta desde Factory.",
-              level: "warning",
-              action: { name: "mod.open", args: { name: "factory" } },
-            });
-            this.openBlockerModal(nextLive, ctx);
-          } else if (isFailed) {
-            playSound("blocked");
-            notify({
-              title: `✕ Factory detenida (${nextLive.mode || "fase"})`,
-              body: nextLive.blocker?.reason || `Terminó con código ${nextLive.exitCode ?? 1}.`,
-              level: "error",
-              action: { name: "mod.open", args: { name: "factory" } },
-            });
-            this.openBlockerModal(nextLive, ctx);
-          } else if (nextLive.status === "done" || nextLive.exitCode === 0) {
-            playSound("done");
-            notify({
-              title: `✓ Factory completada (${nextLive.mode || "fase"})`,
-              body: nextLive.summary || `Listo en ${ctx.name}.`,
-              level: "success",
-              action: { name: "mod.open", args: { name: "factory" } },
-            });
+        // Native notification + sound ONLY once for freshly finished/blocked runs (< 25s old)
+        if (nextLive && !nextLive.active && nextLive.runId) {
+          const seenList = Array.isArray(shared("factory.notifiedRunIds")) ? shared("factory.notifiedRunIds") : [];
+          if (!NOTIFIED_RUNS.has(nextLive.runId) && !seenList.includes(nextLive.runId)) {
+            NOTIFIED_RUNS.add(nextLive.runId);
+            setShared("factory.notifiedRunIds", [...seenList.slice(-24), nextLive.runId]);
+            const ageMs = Date.now() - Date.parse(nextLive.updatedAt || "");
+            const isFresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 25000;
+            if (isFresh) {
+              const isBlocked = nextLive.status === "blocked" || nextLive.exitCode === 2 || Boolean(nextLive.blocker);
+              const isFailed = !isBlocked && (nextLive.status === "failed" || (typeof nextLive.exitCode === "number" && nextLive.exitCode !== 0));
+              if (isBlocked) {
+                playSound("blocked");
+                notify({
+                  title: "⚠️ Factory bloqueada — necesita tu acción",
+                  body: nextLive.blocker?.reason || "Revisa el motivo y responde o reintenta desde Factory.",
+                  level: "warning",
+                  action: { name: "mod.open", args: { name: "factory" } },
+                });
+                this.openBlockerModal(nextLive, ctx);
+              } else if (isFailed) {
+                playSound("blocked");
+                notify({
+                  title: `✕ Factory detenida (${nextLive.mode || "fase"})`,
+                  body: nextLive.blocker?.reason || `Terminó con código ${nextLive.exitCode ?? 1}.`,
+                  level: "error",
+                  action: { name: "mod.open", args: { name: "factory" } },
+                });
+                this.openBlockerModal(nextLive, ctx);
+              } else if (nextLive.status === "done" || nextLive.exitCode === 0) {
+                playSound("done");
+                notify({
+                  title: `✓ Factory completada (${nextLive.mode || "fase"})`,
+                  body: nextLive.summary || `Listo en ${ctx.name}.`,
+                  level: "success",
+                  action: { name: "mod.open", args: { name: "factory" } },
+                });
+              }
+            }
           }
         }
         if (changed || !silent || folderChanged) {
