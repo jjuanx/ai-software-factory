@@ -58,8 +58,8 @@ function setup(scenario, { agent = 'opus', verify = 'node check.js' } = {}) {
     repo,
     git,
     file,
-    run: (args, extraEnv = {}) => {
-      const r = spawnSync(process.execPath, [CLI, ...args], { cwd: repo, env: { ...env, ...extraEnv }, encoding: 'utf8', timeout: 90000 });
+    run: (args, extraEnv = {}, cwd = repo) => {
+      const r = spawnSync(process.execPath, [CLI, ...args], { cwd, env: { ...env, ...extraEnv }, encoding: 'utf8', timeout: 90000 });
       return { code: r.status, out: `${r.stdout}\n${r.stderr}` };
     },
     start: (args) => spawn(process.execPath, [CLI, ...args], { cwd: repo, env, stdio: 'ignore' }),

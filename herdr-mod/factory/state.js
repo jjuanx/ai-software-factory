@@ -41,6 +41,27 @@ export function isLiveFailed(live) {
   return live.status === "failed" || (typeof live.exitCode === "number" && live.exitCode !== 0);
 }
 
+// Una ejecución que terminó hace más de un día es historia, no algo que atender ahora.
+// Lo pausado o detenido por la persona no caduca: lo dejó así para seguir otro día.
+const STALE_MS = 24 * 3600 * 1000;
+
+export function isStaleRun(live, now = Date.now()) {
+  if (!live || live.active || isUserStop(live)) return false;
+  return now - Date.parse(live.updatedAt || "") > STALE_MS;
+}
+
+const MONTHS = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+
+// Resumen de una línea de una ejecución antigua: fecha, issue y cómo acabó.
+export function staleNotice(live, spec) {
+  const d = new Date(live.updatedAt);
+  const heading = /^#\s+(.+)$/m.exec(spec || "")?.[1] || "";
+  const title = heading.replace(/^(spec|especificación)\b\s*[—–:-]*\s*/i, "").trim();
+  const phase = live.blocker?.phase || live.mode || "";
+  const end = isLiveBlocked(live) ? `bloqueada en ${phase}` : isLiveFailed(live) ? `error en ${phase}` : "completada";
+  return ["Última ejecución: " + `${d.getDate()} ${MONTHS[d.getMonth()]}`, title, end].filter(Boolean).join(" · ");
+}
+
 // Qué volver a lanzar tras un bloqueo: un autopilot continúa como autopilot, no como fase suelta.
 export function retryTarget(live) {
   if (live?.mode === "autopilot") return { phase: "autopilot", flags: ["--resume"] };
@@ -61,6 +82,12 @@ export function mainActions({ live, specReady, planTotal, planPending, hasText }
   const start = { id: "start", label: "▶ Empezar issue" };
   const autopilotOpen = live?.mode === "autopilot" && live.status !== "done";
   const unfinished = autopilotOpen || planPending > 0 || (specReady && live?.mode !== "autopilot");
+  if (unfinished && isStaleRun(live)) {
+    return {
+      hint: hasText ? "" : "Describe la issue y pulsa Intro",
+      actions: [start, { id: "resume", label: hasText ? "Continuar la anterior con esta nota" : "Continuar la anterior" }],
+    };
+  }
   if (unfinished) {
     const progress = planTotal ? ` · ${planTotal - planPending}/${planTotal} tareas` : "";
     if (!hasText) return { hint: `Issue a medias${progress}`, actions: [{ id: "resume", label: "▶ Continuar" }] };

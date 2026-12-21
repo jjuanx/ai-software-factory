@@ -2034,17 +2034,20 @@ function cmdWorktree(args) {
   if (action === 'add' || action === 'new') {
     let rawName = '';
     let baseRef = '';
+    let withPlan = false;
     for (let i = 1; i < args.length; i += 1) {
       if (args[i] === '--base' && i + 1 < args.length) {
         baseRef = args[i + 1];
         i += 1;
+      } else if (args[i] === '--with-plan') {
+        withPlan = true;
       } else if (!rawName) {
         rawName = args[i];
       }
     }
     const slug = slugifyWorktreeName(rawName);
     if (!slug) {
-      console.error('Uso: factory worktree add <nombre-ticket> [--base <rama>]');
+      console.error('Uso: factory worktree add <nombre-ticket> [--base <rama>] [--with-plan]');
       process.exit(1);
     }
     const branchName = rawName.includes('/') ? rawName.trim() : `feat/${slug}`;
@@ -2058,9 +2061,10 @@ function cmdWorktree(args) {
     if (baseRef) gitArgs.push(baseRef);
     runGitCapture(gitArgs);
 
+    // Por defecto empieza limpio: la spec y el plan de esta carpeta son de otra issue
     const srcFactory = path.join(repoTop, 'docs', 'factory');
     const dstFactory = path.join(wtPath, 'docs', 'factory');
-    if (fs.existsSync(srcFactory)) {
+    if (withPlan && fs.existsSync(srcFactory)) {
       fs.mkdirSync(dstFactory, { recursive: true });
       for (const f of ['intent.md', 'spec.md', 'plan.md']) {
         const srcFile = path.join(srcFactory, f);

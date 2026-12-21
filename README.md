@@ -14,7 +14,7 @@ Diseñado para trabajar mediante **suscripciones OAuth** (sin consumir claves de
 
 ### Características extra para trabajo multi-proyecto
 - **Ejecuciones persistentes en segundo plano:** cambiar de proyecto o recargar la pestaña **no detiene al agente**; el sidebar muestra un indicador en vivo y puedes reconectarte al stream en cualquier momento.
-- **Git Worktrees aislados:** crea y elimina `git worktree` desde la barra superior (o `factory worktree add <nombre>`) para ejecutar tickets en paralelo heredando `intent.md`, `spec.md` y `plan.md`.
+- **Git Worktrees aislados:** crea y elimina `git worktree` desde la barra superior (o `factory worktree add <nombre>`) para ejecutar tickets en paralelo. Desde el CLI la copia empieza limpia; con `--with-plan` hereda `intent.md`, `spec.md` y `plan.md`.
 - **Auto-descubrimiento inteligente:** escanea `C:\PROYECTOS`, `~/Projects`, `~/Proyectos` (hasta 2 niveles de profundidad) y soporta la variable `FACTORY_PROJECT_ROOTS`.
 
 ---

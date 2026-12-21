@@ -32,6 +32,22 @@ test('botones principales según el estado', async () => {
   assert.equal(at({ live: auto('done'), ...done, hasText: true }), 'start resume');
 });
 
+test('una ejecución antigua no bloquea: lo principal es empezar otra issue', async () => {
+  const { mainActions, isStaleRun, staleNotice } = await load();
+  const ago = (h) => new Date(Date.now() - h * 3600 * 1000).toISOString();
+  const mid = { ...base, specReady: true, planTotal: 16, planPending: 8 };
+  const old = { mode: 'build', active: false, status: 'blocked', exitCode: 2, updatedAt: ago(100), blocker: { phase: 'build' } };
+
+  assert.equal(ids(mainActions({ ...mid, live: old })), 'start resume');
+  assert.equal(ids(mainActions({ ...mid, live: old, hasText: true })), 'start resume');
+  assert.equal(ids(mainActions({ ...mid, live: { ...old, updatedAt: ago(2) }, hasText: true })), 'resume start');
+  assert.equal(isStaleRun({ ...old, status: 'paused', exitCode: 4 }), false);
+  assert.equal(isStaleRun({ ...old, active: true }), false);
+
+  const notice = staleNotice({ ...old, updatedAt: '2026-12-17T11:07:22Z' }, '# Spec — #1332 Tarifas\n\ntexto');
+  assert.equal(notice, 'Última ejecución: 17 dic · #1332 Tarifas · bloqueada en build');
+});
+
 test('pausar o detener no cuenta como fallo; perder el latido sí', async () => {
   const { isLiveFailed, markInterrupted } = await load();
   assert.equal(isLiveFailed({ status: 'paused', exitCode: 4 }), false);

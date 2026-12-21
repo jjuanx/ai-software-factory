@@ -23,7 +23,7 @@ import {
   checking,
   window as appWindow,
 } from "herdr";
-import { markInterrupted, isLiveBlocked, isLiveFailed, isUserStop, retryTarget, mainActions } from "./state.js";
+import { markInterrupted, isLiveBlocked, isLiveFailed, isUserStop, isStaleRun, staleNotice, retryTarget, mainActions } from "./state.js";
 
 const NOTIFIED_RUNS = new Set();
 
@@ -183,7 +183,8 @@ function ago(iso) {
   if (s < 5) return "ahora";
   if (s < 60) return `hace ${s}s`;
   if (s < 3600) return `hace ${Math.floor(s / 60)}m`;
-  return `hace ${Math.floor(s / 3600)}h`;
+  if (s < 172800) return `hace ${Math.floor(s / 3600)}h`;
+  return `hace ${Math.floor(s / 86400)}d`;
 }
 
 const REFRESH_STUCK_MS = 15000;
@@ -736,6 +737,7 @@ export default class FactoryMod extends View {
         );
 
     const main = this.mainState();
+    const stale = isStaleRun(this.live);
     const controlHint = { pause: "Pidiendo la pausa…", unpause: "Quitando la pausa…", stop: "Deteniendo…" }[this.controlPending];
     const mainBtn = (a, primary) =>
       h_flex()
@@ -1013,6 +1015,7 @@ export default class FactoryMod extends View {
             Boolean(
               this.live &&
                 !this.live.active &&
+                !stale &&
                 (isLiveBlocked(this.live) || isLiveFailed(this.live)) &&
                 this.dismissedRunId !== this.live.runId
             ),
@@ -1102,10 +1105,14 @@ export default class FactoryMod extends View {
               .children(main.actions.map((a, i) => mainBtn(a, i === 0)))
               .child(div().text_size(11).text_color(t.muted).child(controlHint || main.hint))
           )
+          .when(stale, (el) =>
+            el.child(div().pt(4).text_size(10.5).text_color(t.dim).truncate().child(staleNotice(this.live, this.artifacts.spec)))
+          )
           // 2b. Visual Pipeline + Live Human Activity Feed
           .when(hasFactory || Boolean(this.live), (el) => {
-            const liveNodes = this.live?.nodes || {};
-            const liveAct = Array.isArray(this.live?.activity) ? this.live.activity.slice(-8).reverse() : [];
+            // Los pasos y la actividad de una ejecución antigua confundirían con algo actual
+            const liveNodes = (!stale && this.live?.nodes) || {};
+            const liveAct = !stale && Array.isArray(this.live?.activity) ? this.live.activity.slice(-8).reverse() : [];
             const isActive = Boolean(this.live?.active);
             const cur = this.live?.current;
 
