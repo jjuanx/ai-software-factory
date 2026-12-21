@@ -6,6 +6,7 @@ const path = require('path');
 const os = require('os');
 const http = require('http');
 const { spawn, spawnSync, execFileSync } = require('child_process');
+const core = require('./factory-core');
 
 const IS_WIN = process.platform === 'win32';
 const HOME_DIR = os.homedir();
@@ -151,9 +152,14 @@ Uso:
 Flujo Express (3 pasos recomendados):
   spec-plan [--agent A] "<desc>"  Paso 1: Genera spec.md + plan.md en 1 pasada [${cfg.phaseAgents.spec}]
   build [--agent A] [--all]       Paso 2: Valida handoff e implementa [${cfg.phaseAgents.build}]
-  verify                          Gate determinista (build/tests en código puro, 0 tokens)
+  verify                          Gate determinista: build y tests (o docs/factory/verify.json), 0 tokens
   audit [--agent A]               Paso 3: Cross-review read-only de git diff [${cfg.phaseAgents.audit}]
-  autopilot [--max-rounds N]      Encadena Plan -> Build -> Verify (max 2 fixes) -> Audit
+  autopilot "<issue>"             Issue nueva: Spec -> Plan -> Build tarea a tarea -> Verify -> Audit, con correcciones
+  autopilot [--resume] ["<nota>"] Continúa donde se quedó; con --resume la nota responde al bloqueo
+  pause                           Pausa el autopilot al terminar el paso actual
+  resume ["<nota>"]               Continúa un autopilot en pausa, detenido o bloqueado
+  stop                            Detiene ahora la ejecución de esta carpeta
+            [--max-rounds N]      Rondas de corrección por gate (1-4, por defecto 2)
 
 Flujo completo / utilidades:
   init [--force]                  Inicializa docs/factory/, .claude/settings.json, CLAUDE.md, GEMINI.md
@@ -297,6 +303,36 @@ function requirePrompt(name) {
 
 let LAST_RUN_USAGE = null;
 let LAST_AGENT_TEXT = '';
+let LAST_BLOCKER = null;
+let AUDIT_HAD_CHANGES = true;
+
+// Fallo de un agente o de una fase, con el código de salida que debe devolver el CLI.
+class PhaseError extends Error {
+  constructor(message, exitCode = 1) {
+    super(message);
+    this.exitCode = exitCode;
+  }
+}
+
+// Límites en minutos, ajustables en ~/.ai-factory/config.json ("timeouts"). 0 = sin límite.
+function timeoutMs(name) {
+  const fromEnv = process.env[`FACTORY_${name.toUpperCase()}_TIMEOUT_MS`];
+  if (fromEnv) return Number(fromEnv) || 0;
+  const minutes = { idle: 15, phase: 90, verify: 30, ...(loadFactoryConfig().timeouts || {}) }[name];
+  return Math.max(0, Number(minutes) || 0) * 60000;
+}
+
+function assertAgentOk(cmd, res) {
+  if (res.timedOut === 'idle') {
+    throw new PhaseError(`${cmd} llevaba ${formatDuration(timeoutMs('idle') / 1000)} sin dar señales y se ha detenido.`, res.code);
+  }
+  if (res.timedOut === 'total') {
+    throw new PhaseError(`${cmd} superó el límite de ${formatDuration(timeoutMs('phase') / 1000)} y se ha detenido.`, res.code);
+  }
+  if (res.error) throw new PhaseError(`No se pudo ejecutar ${cmd}: ${res.error.message}`);
+  // El 2 está reservado para "bloqueada, necesita a la persona"
+  if (res.code !== 0) throw new PhaseError(`${cmd} terminó con error (código ${res.code}).`);
+}
 
 function formatTokenShort(n) {
   const num = Number(n || 0);
@@ -330,9 +366,17 @@ function summarizeToolTarget(input) {
 // to draw the pipeline + human activity feed instead of raw terminal noise.
 // ---------------------------------------------------------------------------
 const LIVE_REL = path.join('docs', 'factory', '.factory-live.json');
+const LOCK_REL = path.join('docs', 'factory', '.factory.lock');
+const CONTROL_REL = path.join('docs', 'factory', '.factory-control.json');
+const STATE_REL = path.join('docs', 'factory', '.factory-state.json');
+const ARCHIVE_REL = path.join('docs', 'factory', 'archive');
+const AUDIT_REPORT_REL = path.join('docs', 'factory', 'audit-report.md');
+const HEARTBEAT_MS = 10000;
+const CONTROL_POLL_MS = 500;
 const LIVE_MAX_ACTIVITY = 40;
 let LIVE = null;
 let LIVE_LAST_FLUSH = 0;
+let BUILD_WAS_CUT = false;
 
 function phaseNode(phase) {
   if (['spec-plan', 'spec', 'plan', 'discover'].includes(phase)) return 'spec';
@@ -346,39 +390,133 @@ function ensureLiveExcluded() {
   try {
     const excludePath = runGitCapture(['rev-parse', '--git-path', 'info/exclude']).trim();
     if (!excludePath) return;
-    const entry = 'docs/factory/.factory-live.json';
     const current = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
-    if (current.split(/\r?\n/).some((l) => l.trim() === entry)) return;
+    const known = new Set(current.split(/\r?\n/).map((l) => l.trim()));
+    const missing = [
+      'docs/factory/.factory-live.json',
+      'docs/factory/.factory-live.json.tmp',
+      'docs/factory/.factory.lock',
+      'docs/factory/.factory-state.json',
+      'docs/factory/.factory-control.json',
+      'docs/factory/.factory-control.json.tmp',
+      'docs/factory/archive/',
+      'docs/factory/audit-report.md',
+    ].filter((e) => !known.has(e));
+    if (!missing.length) return;
     fs.mkdirSync(path.dirname(excludePath), { recursive: true });
-    fs.appendFileSync(excludePath, `${current && !current.endsWith('\n') ? '\n' : ''}${entry}\n`, 'utf8');
+    fs.appendFileSync(excludePath, `${current && !current.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`, 'utf8');
   } catch {
     // Not a git repo: nothing to exclude
   }
 }
 
-function liveBegin(mode) {
+// Reserva la carpeta para esta ejecución. Dos agentes a la vez en el mismo árbol se pisan
+// el código, el plan y el estado del panel.
+function beginRun(mode) {
+  const runId = `${Date.now().toString(36)}-${process.pid}`;
+  const lock = core.acquireLock(LOCK_REL, { pid: process.pid, runId, mode, startedAt: new Date().toISOString() });
+  if (!lock.ok) {
+    const o = lock.owner;
+    console.error(
+      `[Factory] Ya hay una ejecución en marcha en esta carpeta${o.mode ? `: ${o.mode} (PID ${o.pid}, desde ${o.startedAt})` : ''}.\n` +
+        'Espera a que termine o ciérrala. Para trabajar en paralelo: factory worktree add <nombre>'
+    );
+    process.exit(core.EXIT_LOCKED);
+  }
+  process.on('exit', (c) => {
+    core.killAll();
+    liveEnd(typeof c === 'number' ? c : 0);
+    fs.rmSync(CONTROL_REL, { force: true });
+    core.releaseLock(LOCK_REL, runId);
+  });
+  // SIGHUP es lo que llega al cerrar la pestaña del terminal
+  for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+    process.on(sig, () => process.exit(code));
+  }
+  liveBegin(mode, runId);
+  setInterval(readControl, CONTROL_POLL_MS).unref();
+  setInterval(() => {
+    core.touchLock(LOCK_REL);
+    LIVE.heartbeatAt = new Date().toISOString();
+    liveWrite();
+  }, HEARTBEAT_MS).unref();
+}
+
+// Órdenes de `factory pause|resume|stop`. Llevan el runId para que una orden antigua no
+// afecte a otra ejecución.
+function readControl() {
+  let order;
+  try {
+    order = JSON.parse(fs.readFileSync(CONTROL_REL, 'utf8'));
+  } catch {
+    return;
+  }
+  if (order.runId !== LIVE.runId) return;
+  if (order.action === 'stop') {
+    console.error('\n[Factory] Detenida a petición tuya.');
+    process.exit(130);
+  }
+  const pause = order.action === 'pause';
+  if (pause === LIVE.pauseRequested) return;
+  LIVE.pauseRequested = pause;
+  liveActivity('phase', pause ? 'Pausa solicitada: se parará al terminar este paso' : 'Pausa cancelada', true);
+}
+
+// Punto seguro entre pasos. Pausar es terminar el proceso: así no retiene la carpeta y se
+// puede continuar otro día.
+function pausePoint() {
+  readControl();
+  if (LIVE.pauseRequested) throw new PhaseError('Autopilot en pausa. Para continuar: factory resume', core.EXIT_PAUSED);
+}
+
+async function cmdControl(action) {
+  const owner = core.lockOwner(LOCK_REL);
+  if (!owner) throw new PhaseError('No hay ninguna ejecución en marcha en esta carpeta.');
+  if (action === 'pause' && owner.mode !== 'autopilot') {
+    throw new PhaseError(`Solo se puede pausar un autopilot. '${owner.mode}' es un único paso: usa factory stop.`);
+  }
+  fs.writeFileSync(`${CONTROL_REL}.tmp`, JSON.stringify({ runId: owner.runId, action }), 'utf8');
+  fs.renameSync(`${CONTROL_REL}.tmp`, CONTROL_REL);
+  if (action === 'pause') console.log('[Factory] Se pausará al terminar el paso actual.');
+  if (action === 'resume') console.log('[Factory] Sigue en marcha, sin pausa.');
+  if (action !== 'stop') return;
+  for (let i = 0; i < 75; i += 1) {
+    await new Promise((r) => setTimeout(r, 200));
+    if (core.lockOwner(LOCK_REL)?.runId !== owner.runId) {
+      console.log('[Factory] Detenida. Los cambios hechos hasta ahora siguen en la carpeta.');
+      return;
+    }
+  }
+  throw new PhaseError(`La ejecución (PID ${owner.pid}) no ha respondido en 15 s. Cierra su pestaña.`);
+}
+
+function liveBegin(mode, runId) {
   let prevNodes = {};
   try {
     if (fs.existsSync(LIVE_REL)) prevNodes = JSON.parse(fs.readFileSync(LIVE_REL, 'utf8')).nodes || {};
   } catch {
     prevNodes = {};
   }
+  // 'running' en el estado anterior: aquel proceso murió sin poder cerrarlo
+  BUILD_WAS_CUT = ['running', 'stopped'].includes(prevNodes.build?.status);
   // A new Spec+Plan / Autopilot from scratch resets the whole pipeline.
   if (mode === 'spec-plan' || mode === 'spec' || mode === 'discover') prevNodes = {};
   for (const k of Object.keys(prevNodes)) {
     if (prevNodes[k] && prevNodes[k].status === 'running') prevNodes[k].status = 'failed';
   }
   LIVE = {
-    runId: `${Date.now().toString(36)}-${process.pid}`,
+    runId,
     mode,
     pid: process.pid,
     active: true,
     status: 'running',
     startedAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
+    heartbeatAt: new Date().toISOString(),
     current: null,
     nodes: prevNodes,
     activity: [],
+    pauseRequested: false,
     blocker: null,
     summary: '',
     exitCode: null,
@@ -393,13 +531,24 @@ function liveFlush(force = false) {
   if (!force && now - LIVE_LAST_FLUSH < 700) return;
   LIVE_LAST_FLUSH = now;
   LIVE.updatedAt = new Date().toISOString();
-  try {
-    fs.mkdirSync(path.dirname(LIVE_REL), { recursive: true });
-    const tmp = `${LIVE_REL}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(LIVE), 'utf8');
-    fs.renameSync(tmp, LIVE_REL);
-  } catch {
-    // Observability must never break a run
+  LIVE.heartbeatAt = LIVE.updatedAt;
+  liveWrite(force ? 5 : 1);
+}
+
+// En Windows el rename falla si el panel está leyendo el fichero justo entonces. Los cambios
+// importantes se reintentan: perder el último dejaría el panel "en marcha".
+function liveWrite(attempts = 1) {
+  const tmp = `${LIVE_REL}.tmp`;
+  for (let i = 1; i <= attempts; i += 1) {
+    try {
+      fs.mkdirSync(path.dirname(LIVE_REL), { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify(LIVE), 'utf8');
+      fs.renameSync(tmp, LIVE_REL);
+      return;
+    } catch {
+      // Observability must never break a run
+      if (i < attempts) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+    }
   }
 }
 
@@ -456,11 +605,17 @@ function liveEnd(code) {
   LIVE.active = false;
   LIVE.exitCode = code;
   LIVE.current = null;
-  if (code === 0 && !LIVE.blocker) LIVE.status = 'done';
-  else if (code === 2 || LIVE.blocker) LIVE.status = 'blocked';
+  if (code === 0) {
+    LIVE.status = 'done';
+    LIVE.blocker = null;
+  } else if (code === core.EXIT_BLOCKED) LIVE.status = 'blocked';
+  else if (code === core.EXIT_PAUSED) LIVE.status = 'paused';
+  else if ([129, 130, 143].includes(code)) LIVE.status = 'stopped';
   else LIVE.status = 'failed';
+  const byUser = LIVE.status === 'paused' || LIVE.status === 'stopped';
+  if (byUser) LIVE.blocker = null;
 
-  const nodeFinal = LIVE.status === 'done' ? 'done' : LIVE.status === 'blocked' ? 'blocked' : 'failed';
+  const nodeFinal = LIVE.status;
   for (const k of Object.keys(LIVE.nodes)) {
     if (LIVE.nodes[k] && LIVE.nodes[k].status === 'running') LIVE.nodes[k].status = nodeFinal;
   }
@@ -469,8 +624,12 @@ function liveEnd(code) {
       ? 'Factoría terminada'
       : LIVE.status === 'blocked'
       ? `Factoría bloqueada: ${(LIVE.blocker && LIVE.blocker.reason) || 'requiere tu acción'}`
+      : LIVE.status === 'paused'
+      ? 'Factoría en pausa'
+      : LIVE.status === 'stopped'
+      ? 'Factoría detenida a petición tuya'
       : `Factoría detenida (código ${code})`;
-  liveActivity(LIVE.status === 'done' ? 'ok' : 'error', msg, true);
+  liveActivity(LIVE.status === 'done' ? 'ok' : byUser ? 'phase' : 'error', msg, true);
   liveFlush(true);
 }
 
@@ -485,55 +644,27 @@ function summarizeAgentOutput(text) {
 
 function getPlanCounts() {
   const planPath = path.join('docs', 'factory', 'plan.md');
-  if (!fs.existsSync(planPath)) return { done: 0, pending: 0, total: 0, nextTask: '' };
-  const lines = fs.readFileSync(planPath, 'utf8').split(/\r?\n/);
-  let done = 0;
-  let pending = 0;
-  let nextTask = '';
-  for (const l of lines) {
-    if (/^\s*[-*]\s*\[[xX]\]\s+/.test(l)) done += 1;
-    else if (/^\s*[-*]\s*\[\s\]\s+/.test(l)) {
-      pending += 1;
-      if (!nextTask) nextTask = l.replace(/^\s*[-*]\s*\[\s\]\s+/, '').trim();
-    }
-  }
-  return { done, pending, total: done + pending, nextTask };
+  return core.parsePlan(fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '');
 }
 
-function detectPhaseBlocker(phase, agentText) {
-  const text = String(agentText || '');
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-
-  // 1. Explicit blocker line reported by the agent (e.g. "BLOQUEADO — Docker Desktop no está en ejecución")
-  const blockerLine = lines.find((l) =>
-    /(\*\*BLOQUEAD[OA]\*\*|\bBLOQUEAD[OA]\b\s*[:—-]|no está en ejecución|dockerDesktopLinuxEngine|Permission denied|permission check failed|espera tu aprobación|requiere tu aprobación|no pude continuar)/i.test(
-      l
-    )
-  );
-  if (blockerLine) {
-    const cleanReason = blockerLine.replace(/^[#>*\-\s`]+/, '').replace(/\*\*/g, '').trim().slice(0, 200);
-    const idx = lines.indexOf(blockerLine);
-    const detail = lines
-      .slice(Math.max(0, idx), Math.min(lines.length, idx + 4))
-      .join('\n')
-      .replace(/\*\*/g, '')
-      .slice(0, 420);
-    return { phase, reason: cleanReason, detail };
+function detectPhaseBlocker(phase, agentText, planBefore, runAll) {
+  if (phase === 'audit') {
+    if (!AUDIT_HAD_CHANGES || core.isAuditApproved(agentText)) return null;
+    const text = String(agentText || '').trim();
+    return {
+      phase,
+      kind: 'findings',
+      reason: text ? 'El audit encontró problemas que hay que corregir.' : 'El audit no devolvió ningún dictamen.',
+      detail: text.slice(0, 420),
+    };
   }
-
-  // 2. Incomplete plan after build --all / build-fix
-  if (['build', 'build-fix', 'build-pro'].includes(phase)) {
-    const counts = getPlanCounts();
-    if (counts.total > 0 && counts.pending > 0) {
-      const nextHint = counts.nextTask ? ` Siguiente pendiente: ${counts.nextTask}` : '';
-      return {
-        phase,
-        reason: `Quedaron ${counts.pending}/${counts.total} tareas sin completar en plan.md.`,
-        detail: `${summarizeAgentOutput(text)}${nextHint}`.trim().slice(0, 420),
-      };
-    }
-  }
-
+  const isBuild = phase === 'build' || phase === 'build-pro';
+  const plan = isBuild ? core.planBlocker(planBefore, getPlanCounts(), runAll) : null;
+  const specMissing = (phase === 'spec-plan' || phase === 'spec') && !isSpecReady();
+  const said = core.findTextBlocker(agentText, Boolean(plan) || specMissing);
+  if (said) return { phase, ...said };
+  if (plan) return { phase, ...plan, detail: summarizeAgentOutput(agentText) };
+  if (specMissing) return { phase, kind: 'no-progress', reason: 'El agente terminó sin escribir spec.md.', detail: summarizeAgentOutput(agentText) };
   return null;
 }
 
@@ -753,173 +884,164 @@ function cmdQuota(args) {
   console.log('\nCalibra con: factory quota calibrate claude <%> [--5h <%>]  (mira /usage antes y después de una fase)');
 }
 
-function runStreamingAgent(cmd, args, stdinText, engineKind) {
-  return new Promise((resolve) => {
-    const spec = resolveSpawnSpec(cmd, args);
-    const child = spawn(spec.cmd, spec.args, {
-      env: SANITIZED_ENV,
-      shell: spec.shell,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+async function runStreamingAgent(cmd, args, stdinText, engineKind) {
+  const spec = resolveSpawnSpec(cmd, args);
+  let markDone = () => {};
+  let buffer = '';
+  let emittedText = false;
+  let agyTextBuf = '';
+  let collectedText = '';
+  LAST_AGENT_TEXT = '';
+  const seenAgySteps = new Set();
+  const flushAgyText = () => {
+    const s = lastMeaningfulSentence(agyTextBuf);
+    if (s) liveActivity('say', s);
+    agyTextBuf = '';
+  };
+  const usage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreateTokens: 0,
+    totalTokens: 0,
+    costUsd: null,
+    turns: 0,
+  };
 
-    if (stdinText !== null && stdinText !== undefined) {
-      child.stdin.write(stdinText);
+  const handleLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (engineKind === 'plain') {
+      collectedText += `${line}\n`;
+      process.stdout.write(`${line}\n`);
+      return;
     }
-    child.stdin.end();
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      process.stdout.write(`${line}\n`);
+      return;
+    }
 
-    let buffer = '';
-    let emittedText = false;
-    let agyTextBuf = '';
-    let collectedText = '';
-    LAST_AGENT_TEXT = '';
-    const seenAgySteps = new Set();
-    const flushAgyText = () => {
-      const s = lastMeaningfulSentence(agyTextBuf);
-      if (s) liveActivity('say', s);
-      agyTextBuf = '';
-    };
-    const usage = {
-      inputTokens: 0,
-      outputTokens: 0,
-      thinkingTokens: 0,
-      cacheReadTokens: 0,
-      cacheCreateTokens: 0,
-      totalTokens: 0,
-      costUsd: null,
-      turns: 0,
-    };
-
-    const handleLine = (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let obj;
-      try {
-        obj = JSON.parse(trimmed);
-      } catch {
-        process.stdout.write(`${line}\n`);
-        return;
-      }
-
-      if (engineKind === 'agy') {
-        if (obj.event === 'step_update' && obj.step_update) {
-          const su = obj.step_update;
-          if (su.text_delta) {
-            emittedText = true;
-            agyTextBuf += su.text_delta;
-            collectedText += su.text_delta;
-            process.stdout.write(su.text_delta);
-          } else if (su.step_type && su.step_type !== 'agent_response' && su.step_type !== 'user_input' && su.state === 'ACTIVE') {
-            const stepKey = `${su.step_index ?? ''}:${su.tool_name || su.step_type}`;
-            if (!seenAgySteps.has(stepKey)) {
-              seenAgySteps.add(stepKey);
-              flushAgyText();
-              const toolName = su.tool_name || (su.tool_info && su.tool_info.name) || su.step_type;
-              const h = humanizeTool(toolName, su.tool_info && su.tool_info.parameters);
-              process.stdout.write(`\n${h.icon} ${h.text}\n`);
-              liveActivity(h.kind, h.text);
-            }
-          }
-          if (su.usage && su.state === 'DONE') {
-            usage.inputTokens = Math.max(usage.inputTokens, Number(su.usage.input_tokens || 0));
-            usage.outputTokens = Math.max(usage.outputTokens, Number(su.usage.output_tokens || 0));
-            usage.thinkingTokens = Math.max(usage.thinkingTokens, Number(su.usage.thinking_tokens || 0));
-            usage.cacheReadTokens = Math.max(usage.cacheReadTokens, Number(su.usage.cache_read_tokens || 0));
-            usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + usage.thinkingTokens;
-          }
-          return;
-        }
-        if (obj.event === 'result' && obj.result) {
-          const r = obj.result;
-          flushAgyText();
-          if (r.response) {
-            collectedText = String(r.response);
-            if (!emittedText) {
-              emittedText = true;
-              process.stdout.write(collectedText);
-              const s = lastMeaningfulSentence(collectedText);
-              if (s) liveActivity('say', s);
-            }
-          }
-          if (r.usage) {
-            usage.inputTokens = Number(r.usage.input_tokens || usage.inputTokens || 0);
-            usage.outputTokens = Number(r.usage.output_tokens || usage.outputTokens || 0);
-            usage.thinkingTokens = Number(r.usage.thinking_tokens || usage.thinkingTokens || 0);
-            usage.cacheReadTokens = Number(r.usage.cache_read_tokens || usage.cacheReadTokens || 0);
-            usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + usage.thinkingTokens;
-          }
-          if (typeof r.num_turns === 'number') usage.turns = r.num_turns;
-          return;
-        }
-        return;
-      }
-
-      // Claude stream-json
-      if (obj.type === 'assistant' && obj.message && Array.isArray(obj.message.content)) {
-        for (const block of obj.message.content) {
-          if (block.type === 'text' && block.text) {
-            emittedText = true;
-            collectedText = `${collectedText ? `${collectedText}\n` : ''}${block.text}`;
-            process.stdout.write(`\n💬 ${block.text}\n`);
-            const s = lastMeaningfulSentence(block.text);
-            if (s) liveActivity('say', s);
-          } else if (block.type === 'tool_use') {
-            const h = humanizeTool(block.name, block.input);
-            process.stdout.write(`${h.icon} ${h.text}\n`);
+    if (engineKind === 'agy') {
+      if (obj.event === 'step_update' && obj.step_update) {
+        const su = obj.step_update;
+        if (su.text_delta) {
+          emittedText = true;
+          agyTextBuf += su.text_delta;
+          collectedText += su.text_delta;
+          process.stdout.write(su.text_delta);
+        } else if (su.step_type && su.step_type !== 'agent_response' && su.step_type !== 'user_input' && su.state === 'ACTIVE') {
+          const stepKey = `${su.step_index ?? ''}:${su.tool_name || su.step_type}`;
+          if (!seenAgySteps.has(stepKey)) {
+            seenAgySteps.add(stepKey);
+            flushAgyText();
+            const toolName = su.tool_name || (su.tool_info && su.tool_info.name) || su.step_type;
+            const h = humanizeTool(toolName, su.tool_info && su.tool_info.parameters);
+            process.stdout.write(`\n${h.icon} ${h.text}\n`);
             liveActivity(h.kind, h.text);
           }
         }
+        if (su.usage && su.state === 'DONE') {
+          usage.inputTokens = Math.max(usage.inputTokens, Number(su.usage.input_tokens || 0));
+          usage.outputTokens = Math.max(usage.outputTokens, Number(su.usage.output_tokens || 0));
+          usage.thinkingTokens = Math.max(usage.thinkingTokens, Number(su.usage.thinking_tokens || 0));
+          usage.cacheReadTokens = Math.max(usage.cacheReadTokens, Number(su.usage.cache_read_tokens || 0));
+          usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + usage.thinkingTokens;
+        }
         return;
       }
-      if (obj.type === 'content_block_delta' && obj.delta && obj.delta.type === 'text_delta' && obj.delta.text) {
-        emittedText = true;
-        process.stdout.write(obj.delta.text);
-        return;
-      }
-      if (obj.type === 'result') {
-        if (obj.result) {
-          collectedText = String(obj.result);
+      if (obj.event === 'result' && obj.result) {
+        const r = obj.result;
+        flushAgyText();
+        if (r.response) {
+          collectedText = String(r.response);
           if (!emittedText) {
             emittedText = true;
-            process.stdout.write(`${collectedText}\n`);
+            process.stdout.write(collectedText);
+            const s = lastMeaningfulSentence(collectedText);
+            if (s) liveActivity('say', s);
           }
         }
-        if (obj.usage) {
-          usage.inputTokens = Number(obj.usage.input_tokens || 0);
-          usage.cacheReadTokens = Number(obj.usage.cache_read_input_tokens || 0);
-          usage.cacheCreateTokens = Number(obj.usage.cache_creation_input_tokens || 0);
-          usage.outputTokens = Number(obj.usage.output_tokens || 0);
-          usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreateTokens + usage.outputTokens;
+        if (r.usage) {
+          usage.inputTokens = Number(r.usage.input_tokens || usage.inputTokens || 0);
+          usage.outputTokens = Number(r.usage.output_tokens || usage.outputTokens || 0);
+          usage.thinkingTokens = Number(r.usage.thinking_tokens || usage.thinkingTokens || 0);
+          usage.cacheReadTokens = Number(r.usage.cache_read_tokens || usage.cacheReadTokens || 0);
+          usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.outputTokens + usage.thinkingTokens;
         }
-        if (typeof obj.total_cost_usd === 'number') usage.costUsd = Number(obj.total_cost_usd.toFixed(4));
-        if (typeof obj.num_turns === 'number') usage.turns = obj.num_turns;
+        if (typeof r.num_turns === 'number') usage.turns = r.num_turns;
+        if (r.response && !r.error) markDone();
+        return;
       }
-    };
+      return;
+    }
 
-    child.stdout.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
+    // Claude stream-json
+    if (obj.type === 'assistant' && obj.message && Array.isArray(obj.message.content)) {
+      for (const block of obj.message.content) {
+        if (block.type === 'text' && block.text) {
+          emittedText = true;
+          collectedText = `${collectedText ? `${collectedText}\n` : ''}${block.text}`;
+          process.stdout.write(`\n💬 ${block.text}\n`);
+          const s = lastMeaningfulSentence(block.text);
+          if (s) liveActivity('say', s);
+        } else if (block.type === 'tool_use') {
+          const h = humanizeTool(block.name, block.input);
+          process.stdout.write(`${h.icon} ${h.text}\n`);
+          liveActivity(h.kind, h.text);
+        }
+      }
+      return;
+    }
+    if (obj.type === 'content_block_delta' && obj.delta && obj.delta.type === 'text_delta' && obj.delta.text) {
+      emittedText = true;
+      process.stdout.write(obj.delta.text);
+      return;
+    }
+    if (obj.type === 'result') {
+      if (obj.result) {
+        collectedText = String(obj.result);
+        if (!emittedText) {
+          emittedText = true;
+          process.stdout.write(`${collectedText}\n`);
+        }
+      }
+      if (obj.usage) {
+        usage.inputTokens = Number(obj.usage.input_tokens || 0);
+        usage.cacheReadTokens = Number(obj.usage.cache_read_input_tokens || 0);
+        usage.cacheCreateTokens = Number(obj.usage.cache_creation_input_tokens || 0);
+        usage.outputTokens = Number(obj.usage.output_tokens || 0);
+        usage.totalTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreateTokens + usage.outputTokens;
+      }
+      if (typeof obj.total_cost_usd === 'number') usage.costUsd = Number(obj.total_cost_usd.toFixed(4));
+      if (typeof obj.num_turns === 'number') usage.turns = obj.num_turns;
+      if (!obj.is_error) markDone();
+    }
+  };
+
+  const res = await core.runProcess(spec, {
+    env: SANITIZED_ENV,
+    stdin: stdinText ?? null,
+    idleMs: timeoutMs('idle'),
+    totalMs: timeoutMs('phase'),
+    onStdout: (text, done) => {
+      markDone = done;
+      buffer += text;
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
       for (const l of lines) handleLine(l);
-    });
-
-    child.stderr.on('data', (chunk) => {
-      process.stderr.write(chunk.toString('utf8'));
-    });
-
-    child.on('error', (err) => {
-      console.error(`Error ejecutando ${cmd}: ${err.message}`);
-      LAST_RUN_USAGE = usage;
-      resolve(1);
-    });
-
-    child.on('close', (code) => {
-      if (buffer.trim()) handleLine(buffer);
-      if (emittedText) process.stdout.write('\n');
-      LAST_AGENT_TEXT = collectedText;
-      LAST_RUN_USAGE = usage;
-      resolve(typeof code === 'number' ? code : 0);
-    });
+    },
+    onStderr: (text) => process.stderr.write(text),
   });
+  if (buffer.trim()) handleLine(buffer);
+  if (emittedText) process.stdout.write('\n');
+  LAST_AGENT_TEXT = collectedText;
+  LAST_RUN_USAGE = usage;
+  assertAgentOk(cmd, res);
+  return 0;
 }
 
 async function invokeGeminiPrint(mode, promptText) {
@@ -940,9 +1062,7 @@ async function invokeGeminiPrint(mode, promptText) {
     }
 
     try {
-      const code = await runStreamingAgent('agy', args, null, 'agy');
-      if (code !== 0) process.exit(code);
-      return code;
+      return await runStreamingAgent('agy', args, null, 'agy');
     } finally {
       if (tmpPromptFile && fs.existsSync(tmpPromptFile)) {
         try { fs.unlinkSync(tmpPromptFile); } catch { /* ignore */ }
@@ -952,7 +1072,7 @@ async function invokeGeminiPrint(mode, promptText) {
   if (commandExists('gemini')) {
     const dir = EFFORT ? `${effortDirective(EFFORT)}\n\n` : '';
     const finalPrompt = `${dir}${promptText}`;
-    return runInteractiveOrPipe('gemini', ['-p', finalPrompt]);
+    return runStreamingAgent('gemini', ['-p', finalPrompt], null, 'plain');
   }
   console.error("Error: No se encontró 'agy' ni 'gemini' en el PATH.");
   process.exit(1);
@@ -981,9 +1101,7 @@ async function invokeClaudePhase(model, promptName, userText, extraArgs = []) {
   args.push(...extraArgs);
   args.push('--append-system-prompt', sysPrompt);
   const finalUser = userText || 'Ejecuta estrictamente las instrucciones del sistema sobre el repositorio actual.';
-  const code = await runStreamingAgent('claude', args, finalUser, 'claude');
-  if (code !== 0) process.exit(code);
-  return code;
+  return runStreamingAgent('claude', args, finalUser, 'claude');
 }
 
 async function invokeClaudePrint(model, promptName, stdinPayload, readOnly = false) {
@@ -1000,9 +1118,7 @@ async function invokeClaudePrint(model, promptName, stdinPayload, readOnly = fal
     args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Edit,Write,Bash,Glob,Grep');
   }
   args.push('--append-system-prompt', sysPrompt);
-  const code = await runStreamingAgent('claude', args, stdinPayload, 'claude');
-  if (code !== 0) process.exit(code);
-  return code;
+  return runStreamingAgent('claude', args, stdinPayload, 'claude');
 }
 
 function writeIfNeeded(relTarget, force, content) {
@@ -1285,66 +1401,53 @@ function validateSpecHandoff(force = false) {
   }
 }
 
-function detectVerifyCommand(cwd = process.cwd()) {
-  const pkgPath = path.join(cwd, 'package.json');
-  if (fs.existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-      const scripts = (pkg && pkg.scripts) || {};
-      if (scripts.build && scripts.test && !String(scripts.test).includes('no test specified')) {
-        return { cmd: 'npm', args: ['run', 'build'], label: 'npm run build' };
-      }
-      if (scripts.build) return { cmd: 'npm', args: ['run', 'build'], label: 'npm run build' };
-      if (scripts.test && !String(scripts.test).includes('no test specified')) {
-        return { cmd: 'npm', args: ['test'], label: 'npm test' };
-      }
-    } catch {
-      // Fall through
-    }
-  }
-  if (fs.existsSync(path.join(cwd, 'Cargo.toml'))) return { cmd: 'cargo', args: ['test'], label: 'cargo test' };
-  if (fs.existsSync(path.join(cwd, 'go.mod'))) return { cmd: 'go', args: ['test', './...'], label: 'go test ./...' };
-  if (fs.existsSync(path.join(cwd, 'pyproject.toml')) || fs.existsSync(path.join(cwd, 'pytest.ini'))) {
-    return { cmd: 'pytest', args: [], label: 'pytest' };
-  }
-  return null;
-}
-
-function runVerifyGate() {
-  const detected = detectVerifyCommand(process.cwd());
-  if (!detected) {
-    console.log('[Verify Gate] No se detectó comando automático de build/test en este repo (omitido).');
+async function runVerifyGate() {
+  const steps = core.detectVerifySteps(process.cwd());
+  if (!steps.length) {
+    console.log('[Verify Gate] No se detectó comando de build/test (omitido). Puedes definirlo en docs/factory/verify.json.');
+    liveActivity('test', 'Verify omitido: este repo no tiene build ni tests detectables', true);
     return { ok: true, skipped: true, output: '' };
   }
-  console.log(`\n[Verify Gate] Ejecutando verificación determinista: ${detected.label} ...`);
+  if (LIVE) LIVE.blocker = null;
   liveNodeStart('verify', 'deterministic');
-  liveActivity('test', `Probando: ${detected.label}`, true);
-  const spec = resolveSpawnSpec(detected.cmd, detected.args);
   const t0 = Date.now();
-  const res = spawnSync(spec.cmd, spec.args, {
-    env: SANITIZED_ENV,
-    shell: spec.shell,
-    encoding: 'utf8',
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
-  if (combined) console.log(combined);
-  const code = typeof res.status === 'number' ? res.status : 1;
-  const verifySec = Number(((Date.now() - t0) / 1000).toFixed(1));
-  appendRunLog({
-    phase: 'verify',
-    agent: 'deterministic',
-    effort: '-',
-    durationSec: verifySec,
-    exitCode: code,
-  });
-  liveNodeEnd('verify', 'deterministic', code === 0, verifySec, null);
-  if (code === 0) {
-    console.log(`[Verify Gate] OK (${detected.label})`);
-    return { ok: true, skipped: false, output: combined };
+  let code = 0;
+  let failed = null;
+  let output = '';
+  for (const step of steps) {
+    console.log(`\n[Verify Gate] Ejecutando: ${step.label} ...`);
+    liveActivity('test', `Probando: ${step.label}`, true);
+    output = '';
+    const collect = (stream) => (text) => {
+      output = (output + text).slice(-20000);
+      stream.write(text);
+    };
+    const res = await core.runProcess(step.shell ? step : resolveSpawnSpec(step.cmd, step.args), {
+      // CI=1: vitest, jest y similares ejecutan una vez en lugar de quedarse observando cambios
+      env: { ...SANITIZED_ENV, CI: '1' },
+      totalMs: timeoutMs('verify'),
+      onStdout: collect(process.stdout),
+      onStderr: collect(process.stderr),
+    });
+    if (res.timedOut) output += `\n[Factory] ${step.label} superó el límite de ${formatDuration(timeoutMs('verify') / 1000)} y se detuvo.`;
+    if (res.error) output += `\n[Factory] No se pudo ejecutar ${step.label}: ${res.error.message}`;
+    code = res.code;
+    if (code !== 0) {
+      failed = step;
+      break;
+    }
   }
-  console.error(`[Verify Gate] FALLO con código ${code} (${detected.label})`);
-  return { ok: false, skipped: false, output: combined.slice(-4000) };
+  const verifySec = Number(((Date.now() - t0) / 1000).toFixed(1));
+  appendRunLog({ phase: 'verify', agent: 'deterministic', effort: '-', durationSec: verifySec, exitCode: code });
+  liveNodeEnd('verify', 'deterministic', code === 0, verifySec, null);
+  if (!failed) {
+    console.log(`[Verify Gate] OK (${steps.map((x) => x.label).join(' + ')})`);
+    return { ok: true, skipped: false, label: steps.map((x) => x.label).join(' + '), output: output.trim() };
+  }
+  output = output.trim();
+  console.error(`[Verify Gate] FALLO con código ${code} (${failed.label})`);
+  if (LIVE) LIVE.blocker = { phase: 'verify', reason: `Falló ${failed.label} (código ${code}).`, detail: output.slice(-420), ts: new Date().toISOString() };
+  return { ok: false, skipped: false, label: failed.label, output: output.slice(-6000) };
 }
 
 function cmdPreset(args) {
@@ -1372,11 +1475,14 @@ function cmdPreset(args) {
   console.log(`Patrón actualizado a '${chosen.id}' (${chosen.name}).`);
 }
 
-async function runTrackedPhase(phase, agent, fn) {
+async function runTrackedPhase(phase, agent, fn, { runAll = false } = {}) {
   const prevEffort = EFFORT;
   if (!EFFORT) EFFORT = getConfiguredEffort(phase);
   LAST_RUN_USAGE = null;
   LAST_AGENT_TEXT = '';
+  LAST_BLOCKER = null;
+  if (LIVE) LIVE.blocker = null;
+  const planBefore = getPlanCounts();
   const t0 = Date.now();
   let code = 0;
   liveNodeStart(phase, agent);
@@ -1384,7 +1490,7 @@ async function runTrackedPhase(phase, agent, fn) {
     const ret = await fn();
     if (typeof ret === 'number') code = ret;
   } catch (err) {
-    code = 1;
+    code = err.exitCode || 1;
     const failSec = Number(((Date.now() - t0) / 1000).toFixed(1));
     if (LIVE) {
       LIVE.status = 'failed';
@@ -1406,9 +1512,10 @@ async function runTrackedPhase(phase, agent, fn) {
   const u = LAST_RUN_USAGE;
   const engine = engineOf(agent);
   const qp = engine ? quotaPct(engine, u) : { weekly: null, fiveHour: null };
-  const blocker = code === 0 ? detectPhaseBlocker(phase, LAST_AGENT_TEXT) : null;
+  const blocker = code === 0 ? detectPhaseBlocker(phase, LAST_AGENT_TEXT, planBefore, runAll) : null;
+  LAST_BLOCKER = blocker;
   const finalStatus = blocker ? 'blocked' : code === 0 ? 'done' : 'failed';
-  if (blocker) code = 2;
+  if (blocker) code = core.EXIT_BLOCKED;
 
   if (LIVE) {
     if (blocker) {
@@ -1451,13 +1558,121 @@ async function runTrackedPhase(phase, agent, fn) {
   return code;
 }
 
+function readState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_REL, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function updateState(changes) {
+  fs.writeFileSync(STATE_REL, JSON.stringify({ ...readState(), ...changes }, null, 2), 'utf8');
+}
+
+function hasRealPlan() {
+  return getPlanCounts().total > 0;
+}
+
+// Aparta la spec y el plan anteriores sin borrarlos, para empezar una issue nueva.
+function archivePreviousIssue() {
+  if (!isSpecReady() && !hasRealPlan()) return;
+  const dest = path.join(ARCHIVE_REL, new Date().toISOString().replace(/[:.]/g, '-'));
+  fs.mkdirSync(dest, { recursive: true });
+  for (const f of ['intent.md', 'spec.md', 'plan.md', 'qa-report.md', 'audit-report.md']) {
+    const from = path.join('docs', 'factory', f);
+    if (fs.existsSync(from)) fs.renameSync(from, path.join(dest, f));
+  }
+  console.log(`[Autopilot] La spec y el plan anteriores se han guardado en ${dest.replace(/\\/g, '/')}`);
+}
+
+function openQuestions() {
+  if (!fs.existsSync('docs/factory/spec.md')) return '';
+  const lines = fs.readFileSync('docs/factory/spec.md', 'utf8').split(/\r?\n/);
+  const start = lines.findIndex((l) => /^##\s*(Preguntas Cr[ií]ticas Abiertas|Open Questions)/i.test(l));
+  if (start < 0) return '';
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((l) => /^##\s/.test(l));
+  return rest.slice(0, end < 0 ? undefined : end).join('\n').trim() || 'La spec tiene una sección de preguntas abiertas.';
+}
+
+// Deja la factoría esperando a la persona, con el motivo visible en el terminal y en el panel.
+function escalate(phase, reason, detail = '') {
+  if (LIVE) LIVE.blocker = { phase, reason, detail: String(detail || '').trim().slice(0, 420), ts: new Date().toISOString() };
+  console.error(`\n⚠️  [Autopilot DETENIDO] ${reason}`);
+  if (detail) console.error(detail);
+  console.error('Para continuar: factory autopilot --resume "<tu respuesta>"');
+  return core.EXIT_BLOCKED;
+}
+
+// Un fallo suelto del agente (red, límite de tiempo...) se reintenta una vez antes de parar.
+async function runPhaseWithRetry(phase, agent, fn) {
+  try {
+    return await runTrackedPhase(phase, agent, fn);
+  } catch (err) {
+    console.error(`\n[Autopilot] ${phaseTitle(phase)}: ${err.message} Reintentando una vez...`);
+    liveActivity('error', `${err.message} Reintentando…`, true);
+    return runTrackedPhase(phase, agent, fn);
+  }
+}
+
+function runSpecPlan(agent, note) {
+  const full = `${note}\n\nMODO EXPRESS (1 sola pasada): Además de escribir docs/factory/intent.md y docs/factory/spec.md, genera también docs/factory/plan.md con las tareas atómicas "- [ ] Tarea N: ..." listas para ejecutar con factory build. Toma decisiones razonables y documéntalas en spec.md. Solo si falta una decisión que cambia el resultado y no puedes deducirla, añade una sección "## Preguntas Críticas Abiertas" en spec.md.`;
+  if (agent === 'gemini') return invokeGeminiPhase('triage-gemini.md', full);
+  return invokeClaudePhase(agent, 'triage-gemini.md', full);
+}
+
+function runFix(agent, problem) {
+  const task = `Corrección puntual: no implementes tareas nuevas del plan ni cambies docs/factory/spec.md. No borres ni debilites tests. Lee docs/factory/spec.md, corrige únicamente lo siguiente y comprueba que queda resuelto:\n\n${problem}`;
+  if (agent === 'gemini') return invokeGeminiPrint('auto', `${requirePrompt('build-claude.md')}\n\n---\n\n## Instrucción de Ejecución\n${task}\n`);
+  return invokeClaudePhase(agent, 'build-claude.md', task);
+}
+
+// Una tarea por agente, con contexto limpio, hasta agotar el plan.
+async function runBuildLoop(agent, userNote) {
+  const maxRuns = getPlanCounts().pending * 2 + 3;
+  let stalled = '';
+  for (let run = 1; ; run += 1) {
+    const plan = getPlanCounts();
+    if (!plan.pending) return 0;
+    pausePoint();
+    if (run > maxRuns) return escalate('build', `El plan no termina: quedan ${plan.pending} tareas tras ${maxRuns} intentos.`);
+    console.log(`\n=== [Autopilot · Build ${plan.done + 1}/${plan.total}] ${plan.nextTask} (${agent}) ===`);
+    const notes = [
+      userNote,
+      run === 1 && BUILD_WAS_CUT && 'La ejecución anterior se cortó a mitad de una tarea: puede haber cambios parciales en el código. Revísalos con git diff y complétalos.',
+      stalled && `El intento anterior no completó esta tarea: ${stalled} Averigua por qué y termínala. Si no puedes, responde con una línea "BLOQUEADO: <motivo>".`,
+    ].filter(Boolean);
+    let problem;
+    try {
+      await runTrackedPhase('build', agent, () => runBuildPhase(agent, ['--force', ...notes]));
+      problem = LAST_BLOCKER;
+    } catch (err) {
+      problem = { kind: 'error', reason: err.message };
+    }
+    // El agente puede fallar justo después de completar la tarea: eso cuenta como avance.
+    const advanced = getPlanCounts().pending < plan.pending;
+    if (!problem || (advanced && problem.kind !== 'explicit')) {
+      stalled = '';
+      continue;
+    }
+    if (problem.kind === 'explicit' || stalled) return escalate('build', problem.reason, problem.detail);
+    stalled = problem.reason;
+  }
+}
+
 async function cmdAutopilot(args) {
-  let maxRounds = loadFactoryConfig().autopilot?.maxRounds || 2;
+  const cfg = loadFactoryConfig();
+  const clampRounds = (n) => Math.max(1, Math.min(4, Number(n) || 2));
+  let maxRounds = clampRounds(cfg.autopilot?.maxRounds);
+  let resume = false;
   const noteParts = [];
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--max-rounds' && i + 1 < args.length) {
-      maxRounds = Math.max(1, Math.min(4, Number(args[i + 1]) || 2));
+      maxRounds = clampRounds(args[i + 1]);
       i += 1;
+    } else if (args[i] === '--resume') {
+      resume = true;
     } else if (args[i] === '--effort' && i + 1 < args.length) {
       EFFORT = normalizeEffort(args[i + 1]);
       i += 1;
@@ -1467,73 +1682,128 @@ async function cmdAutopilot(args) {
       noteParts.push(args[i]);
     }
   }
-  const userNote = noteParts.join(' ').trim();
-  const cfg = loadFactoryConfig();
+  let note = noteParts.join(' ').trim();
+  const { spec: specAgent, plan: planAgent, build: buildAgent, audit: auditAgent } = cfg.phaseAgents;
 
-  if (!isSpecReady()) {
-    const hasIntent = fs.existsSync('docs/factory/intent.md') && fs.readFileSync('docs/factory/intent.md', 'utf8').trim().length > 250;
-    if (userNote || hasIntent) {
-      if (LIVE) LIVE.nodes = {};
-      const specAgent = cfg.phaseAgents.spec || 'opus';
-      console.log(`\n=== [Autopilot 0/3] Spec + Plan (${specAgent}) ===`);
-      const combinedNote = `${userNote || 'Lee docs/factory/intent.md y el repositorio actual.'}\n\nMODO EXPRESS (1 sola pasada): Además de escribir docs/factory/intent.md y docs/factory/spec.md, genera también docs/factory/plan.md con las tareas atómicas "- [ ] Tarea N: ..." listas para ejecutar con factory build. No dejes preguntas abiertas sin resolver en spec.md; toma decisiones razonables y documéntalas.`;
-      await runTrackedPhase('spec-plan', specAgent, async () => {
-        if (specAgent === 'gemini') await invokeGeminiPhase('triage-gemini.md', combinedNote);
-        else await invokeClaudePhase(specAgent, 'triage-gemini.md', combinedNote);
-      });
+  let dirty = '';
+  try {
+    dirty = runGitCapture(['status', '--porcelain', '--', '.', ':!docs/factory/']).trim();
+  } catch {
+    throw new PhaseError('Autopilot necesita un repositorio Git para poder auditar los cambios. Ejecuta antes: git init');
+  }
+
+  // Texto sin --resume = issue nueva. Repetir la misma issue la continúa.
+  if (note && note === readState().issue) {
+    note = '';
+  } else if (note && !resume) {
+    archivePreviousIssue();
+    if (dirty) console.warn('[Autopilot] Aviso: hay cambios sin commit. El audit los revisará junto con esta issue.');
+    let baseSha = null;
+    try {
+      baseSha = runGitCapture(['rev-parse', '--verify', 'HEAD']).trim();
+    } catch {
+      // Repositorio sin commits todavía
     }
+    fs.writeFileSync(STATE_REL, JSON.stringify({ issue: note, baseSha, startedAt: new Date().toISOString() }, null, 2), 'utf8');
+    if (LIVE) LIVE.nodes = {};
+    BUILD_WAS_CUT = false;
+    note = '';
   }
 
-  validateSpecHandoff(false);
+  // 1. Spec + Plan
+  const questions = openQuestions();
+  if (!isSpecReady() || (questions && note)) {
+    const intentPath = 'docs/factory/intent.md';
+    const hasIntent = fs.existsSync(intentPath) && fs.readFileSync(intentPath, 'utf8').trim().length > 250;
+    const issue = readState().issue || (hasIntent ? 'Lee docs/factory/intent.md y el repositorio actual.' : '');
+    if (!issue && !note) throw new PhaseError('No hay spec ni issue. Ejemplo: factory autopilot "Añadir filtro por fecha"');
+    const reply = note
+      ? `\n\nRespuesta del usuario${questions ? ' a las preguntas abiertas (incorpórala a spec.md y elimina esa sección)' : ''}: ${note}`
+      : '';
+    console.log(`\n=== [Autopilot · Spec + Plan] (${specAgent}) ===`);
+    const code = await runPhaseWithRetry('spec-plan', specAgent, () => runSpecPlan(specAgent, `${issue}${reply}`));
+    if (code !== 0) return escalate('spec-plan', LAST_BLOCKER.reason, LAST_BLOCKER.detail);
+    note = '';
+  }
+  const unanswered = openQuestions();
+  if (unanswered) return escalate('spec-plan', 'La spec necesita una decisión tuya antes de programar.', unanswered);
 
-  const planPath = path.join('docs', 'factory', 'plan.md');
-  const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
-  const hasRealTasks = /^\s*[-*]\s*\[\s\]\s+/m.test(planText) && !planText.includes('Triaje y especificación (`factory spec');
+  // Lo que quedó a medias al pausar, detener o fallar: una nota tuya o una corrección
+  note = [readState().pending, note].filter(Boolean).join('\n\n');
 
-  if (!hasRealTasks) {
-    const planAgent = cfg.phaseAgents.plan || 'gemini';
-    console.log(`\n=== [Autopilot 1/3] Plan Atómico (${planAgent}) ===`);
-    await runTrackedPhase('plan', planAgent, async () => {
-      if (planAgent === 'gemini') await invokeGeminiPhase('plan-atomic.md', '');
-      else await invokeClaudePhase(planAgent, 'plan-atomic.md', 'Lee docs/factory/spec.md y genera docs/factory/plan.md en tareas atómicas.');
-    });
+  if (!hasRealPlan()) {
+    pausePoint();
+    console.log(`\n=== [Autopilot · Plan Atómico] (${planAgent}) ===`);
+    const code = await runPhaseWithRetry('plan', planAgent, () =>
+      planAgent === 'gemini'
+        ? invokeGeminiPhase('plan-atomic.md', '')
+        : invokeClaudePhase(planAgent, 'plan-atomic.md', 'Lee docs/factory/spec.md y genera docs/factory/plan.md en tareas atómicas.')
+    );
+    if (code !== 0) return escalate('plan', LAST_BLOCKER.reason, LAST_BLOCKER.detail);
+    if (!hasRealPlan()) return escalate('plan', 'El agente no generó tareas en plan.md.', summarizeAgentOutput(LAST_AGENT_TEXT));
   }
 
-  const buildAgent = cfg.phaseAgents.build || 'gemini';
-  console.log(`\n=== [Autopilot 2/3] Build --all (${buildAgent}) ===`);
-  const buildCode = await runTrackedPhase('build', buildAgent, async () => {
-    await runBuildPhase(buildAgent, ['--all', '--force']);
-  });
-  if (buildCode !== 0) {
-    console.error(`\n[Autopilot DETENIDO] Build requiere tu intervención (código ${buildCode}).`);
-    process.exit(buildCode);
+  // 2. Build, o corrección directa si el plan ya estaba hecho y la persona pide algo
+  const fix = async (problem) => {
+    updateState({ pending: problem });
+    pausePoint();
+    const code = await runPhaseWithRetry('build-fix', buildAgent, () => runFix(buildAgent, problem));
+    if (code !== 0) return escalate('build', LAST_BLOCKER.reason, LAST_BLOCKER.detail);
+    updateState({ pending: '' });
+    return 0;
+  };
+  if (getPlanCounts().pending) {
+    updateState({ pending: note });
+    const code = await runBuildLoop(buildAgent, note);
+    if (code !== 0) return code;
+    updateState({ pending: '' });
+  } else if (note) {
+    const code = await fix(note);
+    if (code !== 0) return code;
   }
 
-  // Deterministic Verification Gate with hard cap against infinite fix loops (Slide 05 & 06)
-  let verify = runVerifyGate();
-  let round = 1;
-  while (!verify.ok && round <= maxRounds) {
-    console.log(`\n=== [Autopilot Fix Ronda ${round}/${maxRounds}] (${buildAgent}) ===`);
-    const fixNote = `El gate determinista de build/tests falló. Corrige únicamente estos errores sin alterar la spec:\n\n${verify.output}`;
-    await runTrackedPhase('build-fix', buildAgent, async () => {
-      await runBuildPhase(buildAgent, ['--all', '--force', fixNote]);
-    });
-    verify = runVerifyGate();
-    round += 1;
+  // 3. Verify y Audit, cada uno con su tope de correcciones para no entrar en bucle
+  const rounds = { verify: 0, audit: 0 };
+  for (;;) {
+    let gate = 'verify';
+    let problem = '';
+    pausePoint();
+    const verify = await runVerifyGate();
+    if (!verify.ok) {
+      problem = `Falló ${verify.label}:\n\n${verify.output}`;
+    } else {
+      gate = 'audit';
+      pausePoint();
+      console.log(`\n=== [Autopilot · Audit independiente] (${auditAgent}, solo lectura) ===`);
+      const code = await runPhaseWithRetry('audit', auditAgent, () => cmdAudit(['--agent', auditAgent], verify));
+      if (!AUDIT_HAD_CHANGES) return escalate('audit', 'El plan figura como completado, pero no hay cambios de código que auditar.');
+      if (code === 0) break;
+      if (!LAST_AGENT_TEXT.trim()) return escalate('audit', LAST_BLOCKER.reason);
+      problem = `Un auditor independiente encontró estos problemas:\n\n${LAST_AGENT_TEXT}`;
+    }
+    if (rounds[gate] >= maxRounds) {
+      const what = gate === 'verify' ? `${verify.label} sigue fallando` : 'El audit sigue encontrando problemas';
+      return escalate(gate, `${what} tras ${maxRounds} rondas de corrección.`, gate === 'verify' ? verify.output.slice(-420) : LAST_AGENT_TEXT);
+    }
+    rounds[gate] += 1;
+    console.log(`\n=== [Autopilot · Corrección ${rounds[gate]}/${maxRounds} tras ${phaseTitle(gate)}] (${buildAgent}) ===`);
+    const code = await fix(problem);
+    if (code !== 0) return code;
   }
 
-  if (!verify.ok) {
-    console.error(`\n[Autopilot DETENIDO] El gate de build/tests siguió fallando tras ${maxRounds} rondas. Escalando a revisión humana sin gastar cuota en Audit.`);
-    process.exit(1);
-  }
+  const tested = core.detectVerifySteps(process.cwd()).length > 0;
+  const summary = tested ? 'Verify y audit superados.' : 'Audit superado. Este repo no tiene build ni tests que ejecutar.';
+  if (LIVE) LIVE.summary = `${summary} Cambios listos para tu revisión.`;
+  console.log(`\n=== [Autopilot] Completado. ${summary} Revisa los cambios: no se ha hecho push ni merge. ===`);
+  return 0;
+}
 
-  const auditAgent = cfg.phaseAgents.audit || 'opus';
-  console.log(`\n=== [Autopilot 3/3] Audit independiente (${auditAgent} · solo lectura) ===`);
-  await runTrackedPhase('audit', auditAgent, async () => {
-    await cmdAudit(['--agent', auditAgent]);
-  });
-
-  console.log('\n=== [Autopilot] Completado. Revisa el dictamen y haz merge cuando des tu OK. ===');
+// Agente pedido con --agent, para que la telemetría registre el que se usa de verdad.
+function requestedAgent(args, fallback) {
+  const i = args.indexOf('--agent');
+  if (i >= 0 && args[i + 1]) return args[i + 1];
+  const inline = args.find((a) => a.startsWith('--agent='));
+  return inline ? inline.slice('--agent='.length) : fallback;
 }
 
 async function runBuildPhase(defaultAgent, args) {
@@ -1616,7 +1886,17 @@ function runGitCapture(gitArgs, allowExit1 = false) {
   }
 }
 
-async function cmdAudit(args) {
+// El auditor es de solo lectura y no puede ejecutar los tests: recibe el resultado de Verify.
+function verifyEvidence(verify) {
+  if (!verify) return '';
+  const text = verify.skipped
+    ? 'Este repositorio no tiene build ni tests detectables: no se ha ejecutado ninguno.'
+    : `La factoría acaba de ejecutar ${verify.label} sobre este mismo código y ha terminado con código 0. Final de la salida:\n\n\`\`\`\n${verify.output.slice(-1500)}\n\`\`\``;
+  return `\n\n---\n\n## Resultado de Verify\n${text}\n`;
+}
+
+async function cmdAudit(args, verify = null) {
+  AUDIT_HAD_CHANGES = true;
   const { agent, notes } = parsePhaseFlags(args, getConfiguredAgent('audit', 'opus'));
   try {
     runGitCapture(['rev-parse', '--is-inside-work-tree']);
@@ -1652,6 +1932,17 @@ async function cmdAudit(args) {
         // Candidate branch not found
       }
     }
+    // Trabajando directamente en main no hay merge-base útil: se usa el commit en el que
+    // empezó el autopilot, para no perder lo que los agentes hayan comiteado.
+    const { baseSha } = readState();
+    if (diffBase === 'HEAD' && baseSha) {
+      try {
+        runGitCapture(['merge-base', '--is-ancestor', baseSha, 'HEAD']);
+        diffBase = baseSha;
+      } catch {
+        // El commit ya no pertenece a esta rama
+      }
+    }
     trackedDiff = runGitCapture(['diff', diffBase, '--', '.', ':!docs/factory/', ':!GEMINI.md', ':!CLAUDE.md', ':!.claude/settings.json']);
   } else {
     trackedDiff = [
@@ -1677,19 +1968,22 @@ async function cmdAudit(args) {
   const fullDiff = [trackedDiff.trimEnd(), untrackedDiff.trimEnd()].filter(Boolean).join('\n\n');
   if (!fullDiff.trim()) {
     console.log('No hay cambios pendientes (ni archivos modificados ni archivos nuevos sin seguimiento) para auditar.');
-    return;
+    AUDIT_HAD_CHANGES = false;
+    return 0;
   }
 
   const specContent = fs.readFileSync('docs/factory/spec.md', 'utf8');
   const notesBlock = notes ? `\n\n---\n\n## Notas del Usuario\n${notes}\n` : '';
-  const diffPayload = `## docs/factory/spec.md\n\`\`\`markdown\n${specContent}\n\`\`\`\n\n---\n\n## Git Diff Completo\n\`\`\`diff\n${fullDiff}\n\`\`\`${notesBlock}\n`;
+  const diffPayload = `## docs/factory/spec.md\n\`\`\`markdown\n${specContent}\n\`\`\`\n\n---\n\n## Git Diff Completo\n\`\`\`diff\n${fullDiff}\n\`\`\`${verifyEvidence(verify)}${notesBlock}\n`;
 
   if (agent === 'gemini') {
     const instructions = requirePrompt('audit-gemini.md');
-    return invokeGeminiPrint('plan', `${instructions}\n\n---\n\n${diffPayload}`);
+    await invokeGeminiPrint('plan', `${instructions}\n\n---\n\n${diffPayload}`);
+  } else {
+    await invokeClaudePrint(agent, 'audit-gemini.md', `Audita estrictamente el siguiente Git Diff contra docs/factory/spec.md:\n\n${diffPayload}`, true);
   }
-
-  return invokeClaudePrint(agent, 'audit-gemini.md', `Audita estrictamente el siguiente Git Diff contra docs/factory/spec.md:\n\n${diffPayload}`, true);
+  fs.writeFileSync(AUDIT_REPORT_REL, `${LAST_AGENT_TEXT.trim()}\n`, 'utf8');
+  return 0;
 }
 
 function slugifyWorktreeName(raw) {
@@ -1740,17 +2034,20 @@ function cmdWorktree(args) {
   if (action === 'add' || action === 'new') {
     let rawName = '';
     let baseRef = '';
+    let withPlan = false;
     for (let i = 1; i < args.length; i += 1) {
       if (args[i] === '--base' && i + 1 < args.length) {
         baseRef = args[i + 1];
         i += 1;
+      } else if (args[i] === '--with-plan') {
+        withPlan = true;
       } else if (!rawName) {
         rawName = args[i];
       }
     }
     const slug = slugifyWorktreeName(rawName);
     if (!slug) {
-      console.error('Uso: factory worktree add <nombre-ticket> [--base <rama>]');
+      console.error('Uso: factory worktree add <nombre-ticket> [--base <rama>] [--with-plan]');
       process.exit(1);
     }
     const branchName = rawName.includes('/') ? rawName.trim() : `feat/${slug}`;
@@ -1764,9 +2061,10 @@ function cmdWorktree(args) {
     if (baseRef) gitArgs.push(baseRef);
     runGitCapture(gitArgs);
 
+    // Por defecto empieza limpio: la spec y el plan de esta carpeta son de otra issue
     const srcFactory = path.join(repoTop, 'docs', 'factory');
     const dstFactory = path.join(wtPath, 'docs', 'factory');
-    if (fs.existsSync(srcFactory)) {
+    if (withPlan && fs.existsSync(srcFactory)) {
       fs.mkdirSync(dstFactory, { recursive: true });
       for (const f of ['intent.md', 'spec.md', 'plan.md']) {
         const srcFile = path.join(srcFactory, f);
@@ -1946,14 +2244,16 @@ async function main() {
     return;
   }
 
-  const subcmd = argv[idx];
-  const rest = argv.slice(idx + 1);
+  let subcmd = argv[idx];
+  let rest = argv.slice(idx + 1);
+  if (subcmd === 'resume' && !core.lockOwner(LOCK_REL)) {
+    subcmd = 'autopilot';
+    rest = ['--resume', ...rest];
+  }
 
   const LIVE_PHASES = ['discover', 'spec', 'spec-plan', 'plan', 'test-gen', 'build', 'build-pro', 'verify', 'qa', 'audit', 'autopilot'];
   if (LIVE_PHASES.includes(subcmd)) {
-    liveBegin(subcmd);
-    process.on('exit', (c) => liveEnd(typeof c === 'number' ? c : 0));
-    process.on('SIGINT', () => process.exit(130));
+    beginRun(subcmd);
   }
 
   switch (subcmd) {
@@ -1969,7 +2269,7 @@ async function main() {
         console.error('Error: Indica la idea inicial. Ejemplo: factory discover "Sistema de pagos"');
         process.exit(1);
       }
-      await runTrackedPhase('discover', agent, async () => {
+      process.exitCode = await runTrackedPhase('discover', agent, async () => {
         if (agent === 'gemini') await invokeGeminiPhase('discover-gemini.md', notes);
         else await invokeClaudePhase(agent, 'discover-gemini.md', notes);
       });
@@ -1981,7 +2281,7 @@ async function main() {
         console.error('Error: Debes indicar una descripción. Ejemplo: factory spec "Añadir login OAuth"');
         process.exit(1);
       }
-      await runTrackedPhase('spec', agent, async () => {
+      process.exitCode = await runTrackedPhase('spec', agent, async () => {
         if (agent === 'gemini') await invokeGeminiPhase('triage-gemini.md', notes);
         else await invokeClaudePhase(agent, 'triage-gemini.md', notes || 'Lee docs/factory/intent.md y genera docs/factory/spec.md.');
       });
@@ -1994,7 +2294,7 @@ async function main() {
         process.exit(1);
       }
       const combinedNote = `${notes || 'Lee docs/factory/intent.md y el repositorio actual.'}\n\nMODO EXPRESS (1 sola pasada): Además de escribir docs/factory/intent.md y docs/factory/spec.md, genera también docs/factory/plan.md con las tareas atómicas "- [ ] Tarea N: ..." listas para ejecutar con factory build. No dejes preguntas abiertas sin resolver en spec.md; toma decisiones razonables y documéntalas.`;
-      await runTrackedPhase('spec-plan', agent, async () => {
+      process.exitCode = await runTrackedPhase('spec-plan', agent, async () => {
         if (agent === 'gemini') await invokeGeminiPhase('triage-gemini.md', combinedNote);
         else await invokeClaudePhase(agent, 'triage-gemini.md', combinedNote);
       });
@@ -2006,7 +2306,7 @@ async function main() {
         process.exit(1);
       }
       const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('plan', 'gemini'));
-      await runTrackedPhase('plan', agent, async () => {
+      process.exitCode = await runTrackedPhase('plan', agent, async () => {
         if (agent === 'gemini') {
           await invokeGeminiPhase('plan-atomic.md', notes);
         } else {
@@ -2024,7 +2324,7 @@ async function main() {
         process.exit(1);
       }
       const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('test-gen', 'gemini'));
-      await runTrackedPhase('test-gen', agent, async () => {
+      process.exitCode = await runTrackedPhase('test-gen', agent, async () => {
         if (agent === 'gemini') {
           await invokeGeminiPhase('testgen-gemini.md', notes);
         } else {
@@ -2038,17 +2338,17 @@ async function main() {
     }
     case 'build': {
       const defBuild = getConfiguredAgent('build', 'gemini');
-      const exitCode = await runTrackedPhase('build', defBuild, async () => runBuildPhase(defBuild, rest));
-      if (exitCode !== 0) process.exit(exitCode);
+      const agent = requestedAgent(rest, defBuild);
+      process.exitCode = await runTrackedPhase('build', agent, () => runBuildPhase(agent, rest), { runAll: rest.includes('--all') });
       break;
     }
     case 'build-pro': {
-      const exitCode = await runTrackedPhase('build-pro', 'opus', async () => runBuildPhase('opus', rest));
-      if (exitCode !== 0) process.exit(exitCode);
+      const agent = requestedAgent(rest, 'opus');
+      process.exitCode = await runTrackedPhase('build-pro', agent, () => runBuildPhase(agent, rest), { runAll: rest.includes('--all') });
       break;
     }
     case 'verify': {
-      const v = runVerifyGate();
+      const v = await runVerifyGate();
       if (!v.ok) process.exit(1);
       break;
     }
@@ -2058,7 +2358,7 @@ async function main() {
         process.exit(1);
       }
       const { agent, notes } = parsePhaseFlags(rest, getConfiguredAgent('qa', 'gemini'));
-      await runTrackedPhase('qa', agent, async () => {
+      process.exitCode = await runTrackedPhase('qa', agent, async () => {
         if (agent === 'gemini') {
           await invokeGeminiPhase('qa-gemini.md', notes);
         } else {
@@ -2072,11 +2372,16 @@ async function main() {
     }
     case 'audit': {
       const defAudit = getConfiguredAgent('audit', 'opus');
-      await runTrackedPhase('audit', defAudit, async () => cmdAudit(rest));
+      process.exitCode = await runTrackedPhase('audit', requestedAgent(rest, defAudit), () => cmdAudit(rest));
       break;
     }
     case 'autopilot':
-      await cmdAutopilot(rest);
+      process.exitCode = await cmdAutopilot(rest);
+      break;
+    case 'pause':
+    case 'resume':
+    case 'stop':
+      await cmdControl(subcmd);
       break;
     case 'preset':
       cmdPreset(rest);
@@ -2104,6 +2409,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err.message || err);
-  process.exit(1);
+  console.error(`\n[Factory] ${err.message || err}`);
+  process.exit(err.exitCode || 1);
 });

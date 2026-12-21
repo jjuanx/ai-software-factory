@@ -23,6 +23,7 @@ import {
   checking,
   window as appWindow,
 } from "herdr";
+import { markInterrupted, isLiveBlocked, isLiveFailed, isUserStop, isStaleRun, staleNotice, retryTarget, mainActions } from "./state.js";
 
 const NOTIFIED_RUNS = new Set();
 
@@ -182,8 +183,11 @@ function ago(iso) {
   if (s < 5) return "ahora";
   if (s < 60) return `hace ${s}s`;
   if (s < 3600) return `hace ${Math.floor(s / 60)}m`;
-  return `hace ${Math.floor(s / 3600)}h`;
+  if (s < 172800) return `hace ${Math.floor(s / 3600)}h`;
+  return `hace ${Math.floor(s / 86400)}d`;
 }
+
+const REFRESH_STUCK_MS = 15000;
 
 const ACTIVITY_ICONS = {
   read: "📖",
@@ -216,7 +220,7 @@ export default class FactoryMod extends View {
     this.inputFocused = false;
     this.input = InputState.new({
       value: "",
-      placeholder: this.modalAlert ? "Escribe tu respuesta o indicación (opcional)…" : "Descripción para Spec+Plan / Discover o nota para Build…",
+      placeholder: this.modalAlert ? "Escribe tu respuesta o indicación (opcional)…" : "¿Qué quieres construir o corregir?",
     });
     this.input.on("change", (_e, cx) => {
       this.promptText = this.input.value();
@@ -231,9 +235,8 @@ export default class FactoryMod extends View {
       cx.notify();
     });
     this.input.on("submit", (_e, cx) => {
-      if (this.promptText.trim()) {
-        this.launchPhase("spec-plan", cx);
-      }
+      if (this.modalAlert) this.modalReply?.(cx);
+      else if (this.promptText.trim() && !this.live?.active) this.runMain(this.mainState().actions[0].id, cx);
     });
 
     this.cliPath = localStorage.getItem("factory.cliPath") || defaultCliPath();
@@ -242,6 +245,7 @@ export default class FactoryMod extends View {
     this.buildAll = localStorage.getItem("factory.buildAll") === "true";
     this.effort = localStorage.getItem("factory.effort") || "";
     this.showAdvanced = false;
+    this.controlPending = "";
     this.previewKey = null; // null | "spec" | "plan" | "intent" | "qa"
 
     this.config = {
@@ -260,7 +264,10 @@ export default class FactoryMod extends View {
     this.lastNotifiedRunId = localStorage.getItem("factory.lastNotifiedRun") || "";
     this.dismissedRunId = localStorage.getItem("factory.dismissedRun") || "";
     this.loading = false;
-    this.refreshInFlight = false;
+    this.refreshInFlight = 0;
+    this.refreshId = 0;
+    this.beat = { key: "", since: 0 };
+    this.watchedRunId = "";
     this.autoRefresh = localStorage.getItem("factory.autoRefresh") !== "false";
 
     if (checking() || this.modalAlert) return;
@@ -275,11 +282,13 @@ export default class FactoryMod extends View {
 
   refreshAll(cx, opts = {}) {
     const silent = Boolean(opts.silent);
-    if (this.refreshInFlight) return;
+    // Una lectura que no responde no puede congelar el panel: pasado el margen se empieza otra
+    if (this.refreshInFlight && Date.now() - this.refreshInFlight < REFRESH_STUCK_MS) return;
+    const refreshId = ++this.refreshId;
     const ctx = getActiveContext();
     const folderChanged = (ctx.folder || "") !== this.lastFolder;
     this.lastFolder = ctx.folder || "";
-    this.refreshInFlight = true;
+    this.refreshInFlight = Date.now();
     if (!silent || folderChanged) {
       this.loading = true;
       cx.notify();
@@ -349,6 +358,13 @@ export default class FactoryMod extends View {
           }
         }
 
+        if (refreshId !== this.refreshId) return;
+
+        const beatKey = `${ctx.folder}|${nextLive?.runId || ""}|${nextLive?.heartbeatAt || ""}`;
+        if (beatKey !== this.beat.key) this.beat = { key: beatKey, since: ctx.machine ? Date.now() : 0 };
+        nextLive = markInterrupted(nextLive, Date.now() - this.beat.since);
+        if (nextLive?.active) this.watchedRunId = nextLive.runId;
+
         const fp = JSON.stringify([
           ctx.folder || "",
           nextConfig.preset,
@@ -373,6 +389,9 @@ export default class FactoryMod extends View {
         this.recentRuns = nextRuns;
         this.artifacts = nextArtifacts;
         this.live = nextLive;
+        if (!nextLive?.active || (this.controlPending === "pause" && nextLive.pauseRequested) || (this.controlPending === "unpause" && !nextLive.pauseRequested)) {
+          this.controlPending = "";
+        }
 
         // Native notification + sound ONLY once for freshly finished/blocked runs (< 25s old)
         if (nextLive && !nextLive.active && nextLive.runId) {
@@ -381,10 +400,11 @@ export default class FactoryMod extends View {
             NOTIFIED_RUNS.add(nextLive.runId);
             setShared("factory.notifiedRunIds", [...seenList.slice(-24), nextLive.runId]);
             const ageMs = Date.now() - Date.parse(nextLive.updatedAt || "");
-            const isFresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 25000;
+            const isFresh =
+              (nextLive.interrupted && nextLive.runId === this.watchedRunId) || (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 25000);
             if (isFresh) {
-              const isBlocked = nextLive.status === "blocked" || nextLive.exitCode === 2 || Boolean(nextLive.blocker);
-              const isFailed = !isBlocked && (nextLive.status === "failed" || (typeof nextLive.exitCode === "number" && nextLive.exitCode !== 0));
+              const isBlocked = isLiveBlocked(nextLive);
+              const isFailed = isLiveFailed(nextLive);
               if (isBlocked) {
                 playSound("blocked");
                 notify({
@@ -403,6 +423,13 @@ export default class FactoryMod extends View {
                   action: { name: "mod.open", args: { name: "factory" } },
                 });
                 this.openBlockerModal(nextLive, ctx);
+              } else if (nextLive.status === "paused") {
+                notify({
+                  title: "Factory en pausa",
+                  body: `Pulsa Continuar cuando quieras seguir en ${ctx.name}.`,
+                  level: "info",
+                  action: { name: "mod.open", args: { name: "factory" } },
+                });
               } else if (nextLive.status === "done" || nextLive.exitCode === 0) {
                 playSound("done");
                 notify({
@@ -420,8 +447,8 @@ export default class FactoryMod extends View {
           cx.notify();
         }
       } finally {
-        this.refreshInFlight = false;
-        if (this.loading) {
+        if (refreshId === this.refreshId) this.refreshInFlight = 0;
+        if (refreshId === this.refreshId && this.loading) {
           this.loading = false;
           cx.notify();
         }
@@ -471,6 +498,54 @@ export default class FactoryMod extends View {
     });
   }
 
+  mainState() {
+    const plan = parsePlanProgress(this.artifacts.plan);
+    return mainActions({
+      live: this.live,
+      specReady: checkSpecStatus(this.artifacts.spec).ready,
+      planTotal: plan.total,
+      planPending: plan.pending,
+      hasText: Boolean(this.promptText.trim()),
+    });
+  }
+
+  runMain(id, cx) {
+    if (id === "pause" || id === "unpause" || id === "stop") return this.sendControl(id, cx);
+    if (id === "start" && !this.promptText.trim()) {
+      notify({ title: "Describe la issue", body: "Escribe qué quieres construir o corregir y vuelve a pulsar.", level: "info" });
+      this.input.focus();
+      return;
+    }
+    if (this.live?.runId) {
+      this.dismissedRunId = this.live.runId;
+      localStorage.setItem("factory.dismissedRun", this.live.runId);
+    }
+    this.launchPhase("autopilot", cx, id === "resume" ? ["--resume"] : []);
+  }
+
+  // Pausa y parada van por el CLI: es quien sabe qué proceso tiene la carpeta.
+  sendControl(id, cx) {
+    if (this.controlPending) return;
+    const ctx = getActiveContext();
+    this.controlPending = id;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let problem = "";
+      try {
+        const res = await exec("node", [this.cliPath, id === "unpause" ? "resume" : id], { cwd: ctx.folder, on: ctx.machine, timeout: 20000 });
+        if (res.code !== 0) problem = res.stderr || res.stdout || `Código ${res.code}`;
+      } catch (err) {
+        problem = String(err);
+      }
+      if (problem) {
+        this.controlPending = "";
+        cx.notify();
+        notify({ title: "No se pudo completar", body: problem.trim(), level: "error" });
+      }
+      this.refreshAll(cx, { silent: true });
+    });
+  }
+
   launchPhase(phase, cx, extraFlags = []) {
     const ctx = getActiveContext();
     if (!ctx.folder) {
@@ -478,6 +553,16 @@ export default class FactoryMod extends View {
       return;
     }
 
+    if (this.live?.active) {
+      notify({
+        title: "Ya hay una factoría en marcha",
+        body: `Detén '${this.live.mode}' o espera a que termine en esta carpeta, o usa un worktree para trabajar en paralelo.`,
+        level: "warning",
+      });
+      return;
+    }
+
+    const resuming = extraFlags.includes("--resume");
     const note = this.promptText.trim();
     const specCheck = checkSpecStatus(this.artifacts.spec);
     if ((phase === "discover" || phase === "spec-plan" || phase === "spec") && !note && !this.artifacts.intent) {
@@ -493,7 +578,7 @@ export default class FactoryMod extends View {
       });
       return;
     }
-    if (phase === "autopilot" && !specCheck.ready && !note && !this.artifacts.intent) {
+    if (phase === "autopilot" && !resuming && !specCheck.ready && !note && !this.artifacts.intent) {
       notify({
         title: "Falta spec o descripción",
         body: "Escribe arriba la issue/requerimiento para que Autopilot haga Spec + Plan → Build → Verify → Audit.",
@@ -651,6 +736,27 @@ export default class FactoryMod extends View {
             .child(badge)
         );
 
+    const main = this.mainState();
+    const stale = isStaleRun(this.live);
+    const controlHint = { pause: "Pidiendo la pausa…", unpause: "Quitando la pausa…", stop: "Deteniendo…" }[this.controlPending];
+    const mainBtn = (a, primary) =>
+      h_flex()
+        .id(`main-${a.id}`)
+        .h(34)
+        .px(16)
+        .items_center()
+        .rounded(8)
+        .border_1()
+        .border_color(primary ? t.solid : t.border)
+        .bg(primary ? t.solid : t.raised)
+        .text_size(12.5)
+        .font_semibold()
+        .text_color(primary ? t.solid_foreground : t.foreground)
+        .opacity(this.controlPending ? 0.5 : 1)
+        .cursor_pointer()
+        .on_click((_e, cx) => this.runMain(a.id, cx))
+        .child(a.label);
+
     const sectionTitle = (text) =>
       div().pt(8).pb(4).text_size(10.5).font_semibold().text_color(t.dim).child(text.toUpperCase());
 
@@ -658,7 +764,8 @@ export default class FactoryMod extends View {
     if (this.modalAlert || props()?.modalAlert) {
       const mLive = this.modalLive || props()?.live || {};
       const mCtx = this.modalContext || { folder: props()?.folder || ctx.folder, name: props()?.name || ctx.name, branch: props()?.branch || ctx.branch };
-      const isBlocked = mLive.status === "blocked" || mLive.exitCode === 2 || Boolean(mLive.blocker);
+      const isBlocked = isLiveBlocked(mLive);
+      const retry = retryTarget(mLive);
       const phaseTarget = mLive.blocker?.phase || mLive.mode || "build";
       const reasonText =
         mLive.blocker?.reason ||
@@ -685,17 +792,19 @@ export default class FactoryMod extends View {
         const note = withReply ? this.promptText.trim() : "";
         const cliArgs = [];
         if (this.effort) cliArgs.push("--effort", this.effort);
-        cliArgs.push(phaseTarget);
-        if (phaseTarget === "build" && this.buildAll) cliArgs.push("--all");
-        if (note && !["verify", "init"].includes(phaseTarget)) cliArgs.push(note);
+        cliArgs.push(retry.phase, ...retry.flags);
+        if (retry.phase === "build" && this.buildAll) cliArgs.push("--all");
+        if (note && !["verify", "init"].includes(retry.phase)) cliArgs.push(note);
         const argv = ["node", this.runnerPath, ...cliArgs];
         if (overlayId) closeOverlay(overlayId);
         if (mCtx.folder) {
-          run("tab.new", { name: `Factory · ${phaseTarget}`, folder: mCtx.folder, argv });
+          run("tab.new", { name: `Factory · ${retry.phase}`, folder: mCtx.folder, argv });
         } else {
-          this.launchPhase(phaseTarget, cx);
+          this.launchPhase(retry.phase, cx, retry.flags);
         }
       };
+
+      this.modalReply = (cx) => relaunchFromModal(true, cx);
 
       return v_flex()
         .id("factory-blocker-modal")
@@ -768,7 +877,7 @@ export default class FactoryMod extends View {
             .child(
               h_flex()
                 .gap(6)
-                .child(pillBtn("modal-retry", `↻ Reintentar ${phaseTarget}`, true, (_e, cx) => relaunchFromModal(false, cx), t.blocked))
+                .child(pillBtn("modal-retry", "↻ Reintentar", true, (_e, cx) => relaunchFromModal(false, cx), t.blocked))
                 .child(pillBtn("modal-reply", "💬 Responder y reanudar", false, (_e, cx) => relaunchFromModal(true, cx)))
             )
             .child(
@@ -874,7 +983,7 @@ export default class FactoryMod extends View {
               .child(
                 pillBtn(
                   "btn-live",
-                  this.autoRefresh ? "● Live" : "○ Pausa",
+                  this.autoRefresh ? "● Live" : "○ Sin refrescar",
                   this.autoRefresh,
                   (_e, cx) => {
                     this.autoRefresh = !this.autoRefresh;
@@ -906,14 +1015,13 @@ export default class FactoryMod extends View {
             Boolean(
               this.live &&
                 !this.live.active &&
-                (this.live.status === "blocked" ||
-                  this.live.status === "failed" ||
-                  this.live.blocker ||
-                  (typeof this.live.exitCode === "number" && this.live.exitCode !== 0)) &&
+                !stale &&
+                (isLiveBlocked(this.live) || isLiveFailed(this.live)) &&
                 this.dismissedRunId !== this.live.runId
             ),
             (el) => {
-              const isBlocked = this.live.status === "blocked" || this.live.exitCode === 2 || Boolean(this.live.blocker);
+              const isBlocked = isLiveBlocked(this.live);
+              const retry = retryTarget(this.live);
               const phaseTarget = this.live.blocker?.phase || this.live.mode || "build";
               const reasonText =
                 this.live.blocker?.reason ||
@@ -951,35 +1059,19 @@ export default class FactoryMod extends View {
                       .pt(2)
                       .gap(6)
                       .flex_wrap()
-                      .child(
+                      .when(retry.phase !== "autopilot", (row) => row.child(
                         pillBtn(
                           "blocker-retry",
-                          `↻ Reintentar ${phaseTarget}`,
+                          `↻ Reintentar ${retry.phase}`,
                           true,
                           (_e, cx) => {
                             this.dismissedRunId = this.live.runId;
                             localStorage.setItem("factory.dismissedRun", this.live.runId);
-                            this.launchPhase(phaseTarget, cx);
+                            this.launchPhase(retry.phase, cx, retry.flags);
                           },
                           t.blocked
                         )
-                      )
-                      .child(
-                        pillBtn("blocker-reply", "💬 Responder y reanudar", false, (_e, cx) => {
-                          if (!this.promptText.trim()) {
-                            notify({
-                              title: "Escribe tu respuesta arriba",
-                              body: "Indica abajo en el campo de nota qué debe hacer (ej: 'Docker ya está activo' o 'omite la tarea 16') y pulsa de nuevo.",
-                              level: "info",
-                            });
-                            this.input.focus();
-                            return;
-                          }
-                          this.dismissedRunId = this.live.runId;
-                          localStorage.setItem("factory.dismissedRun", this.live.runId);
-                          this.launchPhase(phaseTarget, cx);
-                        })
-                      )
+                      ))
                       .child(
                         pillBtn("blocker-dismiss", "Descartar", false, (_e, cx) => {
                           this.dismissedRunId = this.live.runId;
@@ -991,48 +1083,173 @@ export default class FactoryMod extends View {
               );
             }
           )
-          // 1. Preset selector
-          .child(sectionTitle("1 · Patrón de modelos"))
+          // 1. Issue y botón principal
+          .child(sectionTitle("Issue"))
+          .when(!this.live?.active, (el) => el.child(
+            Input.new(this.input)
+              .h(34)
+              .px(10)
+              .rounded(8)
+              .border_1()
+              .border_color(this.inputFocused ? t.accent : t.input)
+              .bg(t.background)
+              .text_size(12.5)
+              .text_color(t.foreground)
+          ))
           .child(
             h_flex()
-              .gap(6)
-              .flex_wrap()
-              .children(
-                PRESETS.map((p) =>
-                  pillBtn(`preset-${p.id}`, p.short, this.config.preset === p.id, (_e, cx) => this.selectPreset(p.id, cx))
-                )
-              )
-          )
-          .child(
-            h_flex()
-              .pt(4)
+              .pt(6)
               .gap(6)
               .items_center()
-              .justify_between()
-              .child(
-                div()
-                  .text_size(11)
-                  .text_color(t.muted)
-                  .child(
-                    `Spec: ${agentBadgeLabel(agentsMap.spec)} · Build: ${agentBadgeLabel(agentsMap.build)} · Audit: ${agentBadgeLabel(agentsMap.audit)}`
-                  )
-              )
+              .flex_wrap()
+              .children(main.actions.map((a, i) => mainBtn(a, i === 0)))
+              .child(div().text_size(11).text_color(t.muted).child(controlHint || main.hint))
+          )
+          .when(stale, (el) =>
+            el.child(div().pt(4).text_size(10.5).text_color(t.dim).truncate().child(staleNotice(this.live, this.artifacts.spec)))
+          )
+          // 2b. Visual Pipeline + Live Human Activity Feed
+          .when(hasFactory || Boolean(this.live), (el) => {
+            // Los pasos y la actividad de una ejecución antigua confundirían con algo actual
+            const liveNodes = (!stale && this.live?.nodes) || {};
+            const liveAct = !stale && Array.isArray(this.live?.activity) ? this.live.activity.slice(-8).reverse() : [];
+            const isActive = Boolean(this.live?.active);
+            const cur = this.live?.current;
+
+            const nodeState = (id) => {
+              const n = liveNodes[id];
+              // Cada tarea es un build: el paso no está hecho mientras queden otras
+              if (id === "build" && n?.status === "done" && planStats.pending > 0) {
+                return { status: "pending", agent: n.agent, sub: `${planStats.done}/${planStats.total} tareas` };
+              }
+              if (n && n.status) return n;
+              if (id === "spec" && specCheck.ready) return { status: "done", agent: agentsMap.spec };
+              if (id === "build" && planStats.total > 0 && planStats.pending === 0) return { status: "done", agent: agentsMap.build };
+              return { status: "pending", agent: id === "verify" ? "deterministic" : agentsMap[id] };
+            };
+
+            return el
+              .child(sectionTitle("Flujo en vivo"))
               .child(
                 h_flex()
                   .gap(4)
                   .children(
-                    EFFORTS.map((ef) =>
-                      pillBtn(`eff-${ef.id}`, ef.label, this.effort === ef.id, (_e, cx) => {
-                        this.effort = this.effort === ef.id ? "" : ef.id;
-                        localStorage.setItem("factory.effort", this.effort);
-                        cx.notify();
-                      })
-                    )
+                    PIPELINE_NODES.map((node, idx) => {
+                      const st = nodeState(node.id);
+                      const isRun = st.status === "running";
+                      const isDone = st.status === "done";
+                      const isBlocked = st.status === "blocked";
+                      const isFail = st.status === "failed";
+                      const icon = isRun ? "●" : isDone ? "✓" : isBlocked ? "⚠" : isFail ? "✕" : st.status === "stopped" ? "■" : "○";
+                      const color = isRun ? t.working : isDone ? t.done : isBlocked || isFail ? t.blocked : t.dim;
+                      const bColor = isRun ? t.working : isDone ? t.done : isBlocked || isFail ? t.blocked : t.border;
+                      const sub = isRun
+                        ? `${agentBadgeLabel(st.agent)}…`
+                        : st.sub
+                        ? st.sub
+                        : st.durationSec
+                        ? `${fmtDur(st.durationSec)}`
+                        : node.id === "verify"
+                        ? "0 tok"
+                        : agentBadgeLabel(st.agent || agentsMap[node.id]);
+
+                      return h_flex()
+                        .id(`pipe-node-${node.id}`)
+                        .flex_1()
+                        .min_w(0)
+                        .items_center()
+                        .gap(4)
+                        .child(
+                          v_flex()
+                            .flex_1()
+                            .min_w(0)
+                            .px(6)
+                            .py(5)
+                            .rounded(7)
+                            .bg(isRun ? t.selected : t.raised)
+                            .border_1()
+                            .border_color(bColor)
+                            .gap(2)
+                            .child(
+                              h_flex()
+                                .items_center()
+                                .gap(4)
+                                .child(div().text_size(10.5).font_semibold().text_color(color).child(icon))
+                                .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(node.label))
+                            )
+                            .child(div().text_size(10).text_color(isRun ? t.foreground : t.muted).truncate().child(sub))
+                        )
+                        .when(idx < PIPELINE_NODES.length - 1, (arrow) =>
+                          arrow.child(div().text_size(10).text_color(t.dim).child("→"))
+                        );
+                    })
                   )
               )
-          )
+              .when(liveAct.length > 0 || isActive, (feed) =>
+                feed.child(
+                  v_flex()
+                    .mt(5)
+                    .p(9)
+                    .rounded(8)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(isActive ? t.working : t.border)
+                    .gap(5)
+                    .child(
+                      h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(6)
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .text_size(11.5)
+                            .font_semibold()
+                            .text_color(isActive ? t.working : this.live?.exitCode === 0 ? t.done : isUserStop(this.live) ? t.muted : t.blocked)
+                            .truncate()
+                            .child(
+                              isActive
+                                ? `● ${cur ? `${cur.phase} (${agentBadgeLabel(cur.agent)}): ${cur.action}` : "Ejecutando factoría…"}`
+                                : this.live?.exitCode === 0
+                                ? "✓ Última ejecución completada"
+                                : this.live?.status === "paused"
+                                ? "En pausa"
+                                : this.live?.status === "stopped"
+                                ? "■ Detenida por ti"
+                                : `✕ Detenida (código ${this.live?.exitCode ?? 1})`
+                            )
+                        )
+                        .child(div().text_size(10).text_color(t.dim).child(ago(this.live?.updatedAt)))
+                    )
+                    .child(
+                      v_flex()
+                        .gap(3)
+                        .children(
+                          liveAct.map((ev, i) =>
+                            h_flex()
+                              .id(`live-act-${i}`)
+                              .gap(6)
+                              .items_center()
+                              .child(div().text_size(11).child(ACTIVITY_ICONS[ev.kind] || "•"))
+                              .child(
+                                div()
+                                  .flex_1()
+                                  .min_w(0)
+                                  .text_size(11)
+                                  .text_color(i === 0 ? t.foreground : t.muted)
+                                  .truncate()
+                                  .child(ev.text)
+                              )
+                              .child(div().text_size(10).text_color(t.dim).child(ago(ev.ts)))
+                          )
+                        )
+                    )
+                )
+              );
+          })
           // 2. Artifacts status
-          .child(sectionTitle("2 · Artefactos del proyecto"))
+          .child(sectionTitle("Documentos"))
           .child(
             hasFactory
               ? h_flex()
@@ -1121,156 +1338,71 @@ export default class FactoryMod extends View {
                 )
             );
           })
-          // 2b. Visual Pipeline + Live Human Activity Feed
-          .when(hasFactory || Boolean(this.live), (el) => {
-            const liveNodes = this.live?.nodes || {};
-            const liveAct = Array.isArray(this.live?.activity) ? this.live.activity.slice(-8).reverse() : [];
-            const isActive = Boolean(this.live?.active);
-            const cur = this.live?.current;
-
-            const nodeState = (id) => {
-              const n = liveNodes[id];
-              if (n && n.status) return n;
-              if (id === "spec" && specCheck.ready) return { status: "done", agent: agentsMap.spec };
-              if (id === "build" && planStats.total > 0 && planStats.pending === 0) return { status: "done", agent: agentsMap.build };
-              return { status: "pending", agent: id === "verify" ? "deterministic" : agentsMap[id] };
-            };
-
-            return el
-              .child(sectionTitle("Flujo en vivo"))
+          // 1. Preset selector
+          .child(sectionTitle("Modelos"))
+          .child(
+            h_flex()
+              .gap(6)
+              .flex_wrap()
+              .children(
+                PRESETS.map((p) =>
+                  pillBtn(`preset-${p.id}`, p.short, this.config.preset === p.id, (_e, cx) => this.selectPreset(p.id, cx))
+                )
+              )
+          )
+          .child(
+            h_flex()
+              .pt(4)
+              .gap(6)
+              .items_center()
+              .justify_between()
+              .child(
+                div()
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .child(
+                    `Spec: ${agentBadgeLabel(agentsMap.spec)} · Build: ${agentBadgeLabel(agentsMap.build)} · Audit: ${agentBadgeLabel(agentsMap.audit)}`
+                  )
+              )
               .child(
                 h_flex()
                   .gap(4)
                   .children(
-                    PIPELINE_NODES.map((node, idx) => {
-                      const st = nodeState(node.id);
-                      const isRun = st.status === "running";
-                      const isDone = st.status === "done";
-                      const isBlocked = st.status === "blocked";
-                      const isFail = st.status === "failed";
-                      const icon = isRun ? "●" : isDone ? "✓" : isBlocked ? "⚠" : isFail ? "✕" : "○";
-                      const color = isRun ? t.working : isDone ? t.done : isBlocked || isFail ? t.blocked : t.dim;
-                      const bColor = isRun ? t.working : isDone ? t.done : isBlocked || isFail ? t.blocked : t.border;
-                      const sub = isRun
-                        ? `${agentBadgeLabel(st.agent)}…`
-                        : st.durationSec
-                        ? `${fmtDur(st.durationSec)}`
-                        : node.id === "verify"
-                        ? "0 tok"
-                        : agentBadgeLabel(st.agent || agentsMap[node.id]);
-
-                      return h_flex()
-                        .id(`pipe-node-${node.id}`)
-                        .flex_1()
-                        .min_w(0)
-                        .items_center()
-                        .gap(4)
-                        .child(
-                          v_flex()
-                            .flex_1()
-                            .min_w(0)
-                            .px(6)
-                            .py(5)
-                            .rounded(7)
-                            .bg(isRun ? t.selected : t.raised)
-                            .border_1()
-                            .border_color(bColor)
-                            .gap(2)
-                            .child(
-                              h_flex()
-                                .items_center()
-                                .gap(4)
-                                .child(div().text_size(10.5).font_semibold().text_color(color).child(icon))
-                                .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(node.label))
-                            )
-                            .child(div().text_size(10).text_color(isRun ? t.foreground : t.muted).truncate().child(sub))
-                        )
-                        .when(idx < PIPELINE_NODES.length - 1, (arrow) =>
-                          arrow.child(div().text_size(10).text_color(t.dim).child("→"))
-                        );
-                    })
+                    EFFORTS.map((ef) =>
+                      pillBtn(`eff-${ef.id}`, ef.label, this.effort === ef.id, (_e, cx) => {
+                        this.effort = this.effort === ef.id ? "" : ef.id;
+                        localStorage.setItem("factory.effort", this.effort);
+                        cx.notify();
+                      })
+                    )
                   )
               )
-              .when(liveAct.length > 0 || isActive, (feed) =>
-                feed.child(
-                  v_flex()
-                    .mt(5)
-                    .p(9)
-                    .rounded(8)
-                    .bg(t.background)
-                    .border_1()
-                    .border_color(isActive ? t.working : t.border)
-                    .gap(5)
-                    .child(
-                      h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(6)
-                        .child(
-                          div()
-                            .flex_1()
-                            .min_w(0)
-                            .text_size(11.5)
-                            .font_semibold()
-                            .text_color(isActive ? t.working : this.live?.exitCode === 0 ? t.done : t.blocked)
-                            .truncate()
-                            .child(
-                              isActive
-                                ? `● ${cur ? `${cur.phase} (${agentBadgeLabel(cur.agent)}): ${cur.action}` : "Ejecutando factoría…"}`
-                                : this.live?.exitCode === 0
-                                ? "✓ Última ejecución completada"
-                                : `✕ Detenida (código ${this.live?.exitCode ?? 1})`
-                            )
-                        )
-                        .child(div().text_size(10).text_color(t.dim).child(ago(this.live?.updatedAt)))
-                    )
-                    .child(
-                      v_flex()
-                        .gap(3)
-                        .children(
-                          liveAct.map((ev, i) =>
-                            h_flex()
-                              .id(`live-act-${i}`)
-                              .gap(6)
-                              .items_center()
-                              .child(div().text_size(11).child(ACTIVITY_ICONS[ev.kind] || "•"))
-                              .child(
-                                div()
-                                  .flex_1()
-                                  .min_w(0)
-                                  .text_size(11)
-                                  .text_color(i === 0 ? t.foreground : t.muted)
-                                  .truncate()
-                                  .child(ev.text)
-                              )
-                              .child(div().text_size(10).text_color(t.dim).child(ago(ev.ts)))
-                          )
-                        )
-                    )
-                )
-              );
-          })
-          // 3. Prompt input
-          .child(sectionTitle("3 · Requerimiento / Nota rápida"))
-          .child(
-            Input.new(this.input)
-              .h(34)
-              .px(10)
-              .rounded(8)
-              .border_1()
-              .border_color(this.inputFocused ? t.accent : t.input)
-              .bg(t.background)
-              .text_size(12.5)
-              .text_color(t.foreground)
           )
-          // 4. Express 3-step Pipeline + Autopilot
+          // Optional advanced phases toggle
+          .child(
+            h_flex()
+              .pt(6)
+              .child(
+                pillBtn(
+                  "toggle-adv",
+                  this.showAdvanced ? "▾ Ocultar pasos sueltos" : "▸ Pasos sueltos (Spec, Build, Verify, Audit, QA…)",
+                  false,
+                  (_e, cx) => {
+                    this.showAdvanced = !this.showAdvanced;
+                    cx.notify();
+                  }
+                )
+              )
+          )
+          .when(this.showAdvanced, (el) =>
+            el
           .child(
             h_flex()
               .pt(10)
               .pb(5)
               .items_center()
               .justify_between()
-              .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("4 · FLUJO EXPRESS (3 PASOS + AUTOPILOT)"))
+              .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("PASOS SUELTOS"))
               .child(
                 h_flex()
                   .gap(4)
@@ -1333,35 +1465,8 @@ export default class FactoryMod extends View {
                   (_e, cx) => this.launchPhase("audit", cx)
                 )
               )
-              .child(
-                actionCard(
-                  "phase-autopilot",
-                  "⚡ Autopilot (Spec → Build → Verify → Audit)",
-                  "Si falta spec.md la genera; luego encadena Build → Verify (máx 2 fixes) → Audit",
-                  "Auto",
-                  false,
-                  (_e, cx) => this.launchPhase("autopilot", cx)
-                )
-              )
           )
-          // Optional advanced phases toggle
-          .child(
-            h_flex()
-              .pt(6)
-              .child(
-                pillBtn(
-                  "toggle-adv",
-                  this.showAdvanced ? "▾ Ocultar fases opcionales" : "▸ Fases opcionales (Discover / Plan / Tests / QA / Build Pro)",
-                  false,
-                  (_e, cx) => {
-                    this.showAdvanced = !this.showAdvanced;
-                    cx.notify();
-                  }
-                )
-              )
-          )
-          .when(this.showAdvanced, (el) =>
-            el.child(
+            .child(
               h_flex()
                 .pt(4)
                 .gap(6)
@@ -1396,7 +1501,7 @@ export default class FactoryMod extends View {
             const geminiPctStr = qGeminiW ? ` (~${((gemini7d / qGeminiW) * 100).toFixed(1)}% sem)` : "";
 
             return el
-              .child(sectionTitle("5 · Consumo y ejecuciones"))
+              .child(sectionTitle("Consumo y ejecuciones"))
               .child(
                 v_flex()
                   .mb(4)

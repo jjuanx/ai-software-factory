@@ -24,3 +24,4 @@ Tu prioridad absoluta es implementar con precisión, calidad de producción y **
    - Ejecuta el comando de verificación de la tarea y los tests relevantes; confirma que pasan.
    - Una vez verificado que todo pasa, actualiza esa tarea en `docs/factory/plan.md` cambiando `- [ ]` por `- [x]`.
    - Reporta de forma concisa: tarea completada, archivos modificados, comando de tests ejecutado y resultado real observado.
+   - Si no puedes completar la tarea porque necesitas algo del usuario (un servicio, un permiso, una decisión), no la marques y termina con una línea que empiece exactamente por `BLOQUEADO: ` seguida del motivo concreto.

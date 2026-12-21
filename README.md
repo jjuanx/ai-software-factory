@@ -14,7 +14,7 @@ Diseñado para trabajar mediante **suscripciones OAuth** (sin consumir claves de
 
 ### Características extra para trabajo multi-proyecto
 - **Ejecuciones persistentes en segundo plano:** cambiar de proyecto o recargar la pestaña **no detiene al agente**; el sidebar muestra un indicador en vivo y puedes reconectarte al stream en cualquier momento.
-- **Git Worktrees aislados:** crea y elimina `git worktree` desde la barra superior (o `factory worktree add <nombre>`) para ejecutar tickets en paralelo heredando `intent.md`, `spec.md` y `plan.md`.
+- **Git Worktrees aislados:** crea y elimina `git worktree` desde la barra superior (o `factory worktree add <nombre>`) para ejecutar tickets en paralelo. Desde el CLI la copia empieza limpia; con `--with-plan` hereda `intent.md`, `spec.md` y `plan.md`.
 - **Auto-descubrimiento inteligente:** escanea `C:\PROYECTOS`, `~/Projects`, `~/Proyectos` (hasta 2 niveles de profundidad) y soporta la variable `FACTORY_PROJECT_ROOTS`.
 
 ---
@@ -106,6 +106,51 @@ factory build --agent gemini --effort high
 factory qa --agent opus
 factory audit
 factory status
+```
+
+### Autopilot
+
+```bash
+factory autopilot "Añadir filtro por fecha al listado"   # issue nueva, de principio a fin
+factory autopilot                                         # continúa la issue actual
+factory autopilot --resume "Usa euros, no dólares"        # responde a un bloqueo y continúa
+```
+
+Encadena Spec + Plan → Build (un agente por tarea) → Verify → Audit. Si Verify o Audit encuentran problemas, los corrige y vuelve a comprobarlo (`--max-rounds`, 2 por defecto). Se detiene y te avisa solo si la spec necesita una decisión, una tarea se atasca dos veces o se agotan las correcciones. **Nunca hace push ni merge.**
+
+- `factory pause` para al terminar el paso actual, `factory stop` corta ya y `factory resume ["nota"]` continúa. En el panel de Herdr son los botones **Pausar**, **Detener** y **Continuar**.
+- Al empezar una issue nueva, la spec y el plan anteriores se guardan en `docs/factory/archive/`.
+- Solo puede haber una ejecución por carpeta. Para trabajar en paralelo, usa `factory worktree add <nombre>`.
+- El último dictamen queda en `docs/factory/audit-report.md`.
+
+**Verify** ejecuta `npm run build` y `npm test` (o el equivalente en Cargo, Go y pytest). Para usar otros comandos, crea `docs/factory/verify.json`:
+
+```json
+{ "commands": ["npm run lint", "npm test -- --run"] }
+```
+
+**Límites de tiempo**, en minutos, en `~/.ai-factory/config.json` (0 = sin límite). Estos son los valores por defecto:
+
+```json
+{ "timeouts": { "idle": 15, "phase": 90, "verify": 30 } }
+```
+
+| Código de salida | Significado |
+|---|---|
+| 0 | Completado |
+| 1 | Error |
+| 2 | Bloqueada: necesita tu respuesta |
+| 3 | Ya hay otra ejecución en la carpeta |
+| 4 | En pausa |
+| 130 | Detenida por ti |
+| 124 | Un agente superó el límite de tiempo |
+
+---
+
+## Desarrollo
+
+```bash
+npm test   # usa agentes simulados: no consume cuota
 ```
 
 ---

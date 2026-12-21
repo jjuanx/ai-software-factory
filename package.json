@@ -1,0 +1,7 @@
+{
+  "name": "ai-software-factory",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/core.test.js test/autopilot.test.js test/autopilot-stops.test.js test/phases.test.js test/control.test.js test/panel.test.js test/worktree.test.js"
+  }
+}
