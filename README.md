@@ -108,6 +108,48 @@ factory audit
 factory status
 ```
 
+### Autopilot
+
+```bash
+factory autopilot "Añadir filtro por fecha al listado"   # issue nueva, de principio a fin
+factory autopilot                                         # continúa la issue actual
+factory autopilot --resume "Usa euros, no dólares"        # responde a un bloqueo y continúa
+```
+
+Encadena Spec + Plan → Build (un agente por tarea) → Verify → Audit. Si Verify o Audit encuentran problemas, los corrige y vuelve a comprobarlo (`--max-rounds`, 2 por defecto). Se detiene y te avisa solo si la spec necesita una decisión, una tarea se atasca dos veces o se agotan las correcciones. **Nunca hace push ni merge.**
+
+- Al empezar una issue nueva, la spec y el plan anteriores se guardan en `docs/factory/archive/`.
+- Solo puede haber una ejecución por carpeta. Para trabajar en paralelo, usa `factory worktree add <nombre>`.
+- El último dictamen queda en `docs/factory/audit-report.md`.
+
+**Verify** ejecuta `npm run build` y `npm test` (o el equivalente en Cargo, Go y pytest). Para usar otros comandos, crea `docs/factory/verify.json`:
+
+```json
+{ "commands": ["npm run lint", "npm test -- --run"] }
+```
+
+**Límites de tiempo**, en minutos, en `~/.ai-factory/config.json` (0 = sin límite). Estos son los valores por defecto:
+
+```json
+{ "timeouts": { "idle": 15, "phase": 90, "verify": 30 } }
+```
+
+| Código de salida | Significado |
+|---|---|
+| 0 | Completado |
+| 1 | Error |
+| 2 | Bloqueada: necesita tu respuesta |
+| 3 | Ya hay otra ejecución en la carpeta |
+| 124 | Un agente superó el límite de tiempo |
+
+---
+
+## Desarrollo
+
+```bash
+npm test   # usa agentes simulados: no consume cuota
+```
+
 ---
 
 ## Actualizar a la última versión

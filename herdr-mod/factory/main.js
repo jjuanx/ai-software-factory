@@ -185,6 +185,43 @@ function ago(iso) {
   return `hace ${Math.floor(s / 3600)}h`;
 }
 
+// El CLI escribe un latido cada 10 s. Sin latido, el proceso murió sin poder avisar
+// (terminal cerrada, equipo apagado...) y el panel no debe seguir mostrándolo en marcha.
+const HEARTBEAT_LOST_MS = 45000;
+const REFRESH_STUCK_MS = 15000;
+
+function markInterrupted(live, unchangedMs) {
+  if (!live || !live.active || !live.heartbeatAt) return live;
+  const age = Date.now() - Date.parse(live.heartbeatAt);
+  // unchangedMs evita falsos positivos si el reloj de otra máquina no coincide con el nuestro
+  if (!(age > HEARTBEAT_LOST_MS) || unchangedMs < HEARTBEAT_LOST_MS) return live;
+  const phase = live.current?.phase || live.mode || "build";
+  const nodes = {};
+  for (const [id, n] of Object.entries(live.nodes || {})) {
+    nodes[id] = n?.status === "running" ? { ...n, status: "failed" } : n;
+  }
+  return {
+    ...live,
+    nodes,
+    active: false,
+    interrupted: true,
+    status: "failed",
+    exitCode: 1,
+    current: null,
+    blocker: { phase, reason: "La ejecución se interrumpió: el proceso ya no responde.", detail: "Puedes reintentar; lo ya completado en plan.md se conserva." },
+  };
+}
+
+function isLiveBlocked(live) {
+  return live?.status === "blocked" || live?.exitCode === 2;
+}
+
+// Qué volver a lanzar tras un bloqueo: un autopilot continúa como autopilot, no como fase suelta.
+function retryTarget(live) {
+  if (live?.mode === "autopilot") return { phase: "autopilot", flags: ["--resume"] };
+  return { phase: live?.blocker?.phase || live?.mode || "build", flags: [] };
+}
+
 const ACTIVITY_ICONS = {
   read: "📖",
   edit: "✏️",
@@ -260,7 +297,10 @@ export default class FactoryMod extends View {
     this.lastNotifiedRunId = localStorage.getItem("factory.lastNotifiedRun") || "";
     this.dismissedRunId = localStorage.getItem("factory.dismissedRun") || "";
     this.loading = false;
-    this.refreshInFlight = false;
+    this.refreshInFlight = 0;
+    this.refreshId = 0;
+    this.beat = { key: "", since: 0 };
+    this.watchedRunId = "";
     this.autoRefresh = localStorage.getItem("factory.autoRefresh") !== "false";
 
     if (checking() || this.modalAlert) return;
@@ -275,11 +315,13 @@ export default class FactoryMod extends View {
 
   refreshAll(cx, opts = {}) {
     const silent = Boolean(opts.silent);
-    if (this.refreshInFlight) return;
+    // Una lectura que no responde no puede congelar el panel: pasado el margen se empieza otra
+    if (this.refreshInFlight && Date.now() - this.refreshInFlight < REFRESH_STUCK_MS) return;
+    const refreshId = ++this.refreshId;
     const ctx = getActiveContext();
     const folderChanged = (ctx.folder || "") !== this.lastFolder;
     this.lastFolder = ctx.folder || "";
-    this.refreshInFlight = true;
+    this.refreshInFlight = Date.now();
     if (!silent || folderChanged) {
       this.loading = true;
       cx.notify();
@@ -349,6 +391,13 @@ export default class FactoryMod extends View {
           }
         }
 
+        if (refreshId !== this.refreshId) return;
+
+        const beatKey = `${ctx.folder}|${nextLive?.runId || ""}|${nextLive?.heartbeatAt || ""}`;
+        if (beatKey !== this.beat.key) this.beat = { key: beatKey, since: ctx.machine ? Date.now() : 0 };
+        nextLive = markInterrupted(nextLive, Date.now() - this.beat.since);
+        if (nextLive?.active) this.watchedRunId = nextLive.runId;
+
         const fp = JSON.stringify([
           ctx.folder || "",
           nextConfig.preset,
@@ -381,9 +430,10 @@ export default class FactoryMod extends View {
             NOTIFIED_RUNS.add(nextLive.runId);
             setShared("factory.notifiedRunIds", [...seenList.slice(-24), nextLive.runId]);
             const ageMs = Date.now() - Date.parse(nextLive.updatedAt || "");
-            const isFresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 25000;
+            const isFresh =
+              (nextLive.interrupted && nextLive.runId === this.watchedRunId) || (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 25000);
             if (isFresh) {
-              const isBlocked = nextLive.status === "blocked" || nextLive.exitCode === 2 || Boolean(nextLive.blocker);
+              const isBlocked = isLiveBlocked(nextLive);
               const isFailed = !isBlocked && (nextLive.status === "failed" || (typeof nextLive.exitCode === "number" && nextLive.exitCode !== 0));
               if (isBlocked) {
                 playSound("blocked");
@@ -420,8 +470,8 @@ export default class FactoryMod extends View {
           cx.notify();
         }
       } finally {
-        this.refreshInFlight = false;
-        if (this.loading) {
+        if (refreshId === this.refreshId) this.refreshInFlight = 0;
+        if (refreshId === this.refreshId && this.loading) {
           this.loading = false;
           cx.notify();
         }
@@ -478,6 +528,16 @@ export default class FactoryMod extends View {
       return;
     }
 
+    if (this.live?.active) {
+      notify({
+        title: "Ya hay una factoría en marcha",
+        body: `Espera a que termine '${this.live.mode}' en esta carpeta, o usa un worktree para trabajar en paralelo.`,
+        level: "warning",
+      });
+      return;
+    }
+
+    const resuming = extraFlags.includes("--resume");
     const note = this.promptText.trim();
     const specCheck = checkSpecStatus(this.artifacts.spec);
     if ((phase === "discover" || phase === "spec-plan" || phase === "spec") && !note && !this.artifacts.intent) {
@@ -493,7 +553,7 @@ export default class FactoryMod extends View {
       });
       return;
     }
-    if (phase === "autopilot" && !specCheck.ready && !note && !this.artifacts.intent) {
+    if (phase === "autopilot" && !resuming && !specCheck.ready && !note && !this.artifacts.intent) {
       notify({
         title: "Falta spec o descripción",
         body: "Escribe arriba la issue/requerimiento para que Autopilot haga Spec + Plan → Build → Verify → Audit.",
@@ -658,7 +718,8 @@ export default class FactoryMod extends View {
     if (this.modalAlert || props()?.modalAlert) {
       const mLive = this.modalLive || props()?.live || {};
       const mCtx = this.modalContext || { folder: props()?.folder || ctx.folder, name: props()?.name || ctx.name, branch: props()?.branch || ctx.branch };
-      const isBlocked = mLive.status === "blocked" || mLive.exitCode === 2 || Boolean(mLive.blocker);
+      const isBlocked = isLiveBlocked(mLive);
+      const retry = retryTarget(mLive);
       const phaseTarget = mLive.blocker?.phase || mLive.mode || "build";
       const reasonText =
         mLive.blocker?.reason ||
@@ -685,15 +746,15 @@ export default class FactoryMod extends View {
         const note = withReply ? this.promptText.trim() : "";
         const cliArgs = [];
         if (this.effort) cliArgs.push("--effort", this.effort);
-        cliArgs.push(phaseTarget);
-        if (phaseTarget === "build" && this.buildAll) cliArgs.push("--all");
-        if (note && !["verify", "init"].includes(phaseTarget)) cliArgs.push(note);
+        cliArgs.push(retry.phase, ...retry.flags);
+        if (retry.phase === "build" && this.buildAll) cliArgs.push("--all");
+        if (note && !["verify", "init"].includes(retry.phase)) cliArgs.push(note);
         const argv = ["node", this.runnerPath, ...cliArgs];
         if (overlayId) closeOverlay(overlayId);
         if (mCtx.folder) {
-          run("tab.new", { name: `Factory · ${phaseTarget}`, folder: mCtx.folder, argv });
+          run("tab.new", { name: `Factory · ${retry.phase}`, folder: mCtx.folder, argv });
         } else {
-          this.launchPhase(phaseTarget, cx);
+          this.launchPhase(retry.phase, cx, retry.flags);
         }
       };
 
@@ -768,7 +829,7 @@ export default class FactoryMod extends View {
             .child(
               h_flex()
                 .gap(6)
-                .child(pillBtn("modal-retry", `↻ Reintentar ${phaseTarget}`, true, (_e, cx) => relaunchFromModal(false, cx), t.blocked))
+                .child(pillBtn("modal-retry", `↻ Reintentar ${retry.phase}`, true, (_e, cx) => relaunchFromModal(false, cx), t.blocked))
                 .child(pillBtn("modal-reply", "💬 Responder y reanudar", false, (_e, cx) => relaunchFromModal(true, cx)))
             )
             .child(
@@ -913,7 +974,8 @@ export default class FactoryMod extends View {
                 this.dismissedRunId !== this.live.runId
             ),
             (el) => {
-              const isBlocked = this.live.status === "blocked" || this.live.exitCode === 2 || Boolean(this.live.blocker);
+              const isBlocked = isLiveBlocked(this.live);
+              const retry = retryTarget(this.live);
               const phaseTarget = this.live.blocker?.phase || this.live.mode || "build";
               const reasonText =
                 this.live.blocker?.reason ||
@@ -954,12 +1016,12 @@ export default class FactoryMod extends View {
                       .child(
                         pillBtn(
                           "blocker-retry",
-                          `↻ Reintentar ${phaseTarget}`,
+                          `↻ Reintentar ${retry.phase}`,
                           true,
                           (_e, cx) => {
                             this.dismissedRunId = this.live.runId;
                             localStorage.setItem("factory.dismissedRun", this.live.runId);
-                            this.launchPhase(phaseTarget, cx);
+                            this.launchPhase(retry.phase, cx, retry.flags);
                           },
                           t.blocked
                         )
@@ -977,7 +1039,7 @@ export default class FactoryMod extends View {
                           }
                           this.dismissedRunId = this.live.runId;
                           localStorage.setItem("factory.dismissedRun", this.live.runId);
-                          this.launchPhase(phaseTarget, cx);
+                          this.launchPhase(retry.phase, cx, retry.flags);
                         })
                       )
                       .child(
@@ -1337,7 +1399,7 @@ export default class FactoryMod extends View {
                 actionCard(
                   "phase-autopilot",
                   "⚡ Autopilot (Spec → Build → Verify → Audit)",
-                  "Si falta spec.md la genera; luego encadena Build → Verify (máx 2 fixes) → Audit",
+                  "Con texto arriba: issue nueva de principio a fin. Sin texto: continúa la actual",
                   "Auto",
                   false,
                   (_e, cx) => this.launchPhase("autopilot", cx)
