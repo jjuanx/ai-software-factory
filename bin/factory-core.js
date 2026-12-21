@@ -10,6 +10,7 @@ const { spawn, spawnSync } = require('child_process');
 const IS_WIN = process.platform === 'win32';
 const EXIT_BLOCKED = 2;
 const EXIT_LOCKED = 3;
+const EXIT_PAUSED = 4;
 const EXIT_TIMEOUT = 124;
 
 // ---------------------------------------------------------------- plan.md
@@ -141,6 +142,12 @@ function readLock(file) {
   } catch {
     return null;
   }
+}
+
+// Quién está trabajando ahora en la carpeta, o null si nadie.
+function lockOwner(file) {
+  const held = readLock(file);
+  return held && held.owner && held.ageMs < LOCK_STALE_MS && pidAlive(held.owner.pid) ? held.owner : null;
 }
 
 function acquireLock(file, owner) {
@@ -297,6 +304,7 @@ function runProcess(spec, opts = {}) {
 module.exports = {
   EXIT_BLOCKED,
   EXIT_LOCKED,
+  EXIT_PAUSED,
   EXIT_TIMEOUT,
   parsePlan,
   planBlocker,
@@ -304,6 +312,7 @@ module.exports = {
   isAuditApproved,
   detectVerifySteps,
   acquireLock,
+  lockOwner,
   touchLock,
   releaseLock,
   runProcess,

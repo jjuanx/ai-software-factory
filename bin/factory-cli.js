@@ -156,6 +156,9 @@ Flujo Express (3 pasos recomendados):
   audit [--agent A]               Paso 3: Cross-review read-only de git diff [${cfg.phaseAgents.audit}]
   autopilot "<issue>"             Issue nueva: Spec -> Plan -> Build tarea a tarea -> Verify -> Audit, con correcciones
   autopilot [--resume] ["<nota>"] Continúa donde se quedó; con --resume la nota responde al bloqueo
+  pause                           Pausa el autopilot al terminar el paso actual
+  resume ["<nota>"]               Continúa un autopilot en pausa, detenido o bloqueado
+  stop                            Detiene ahora la ejecución de esta carpeta
             [--max-rounds N]      Rondas de corrección por gate (1-4, por defecto 2)
 
 Flujo completo / utilidades:
@@ -364,13 +367,16 @@ function summarizeToolTarget(input) {
 // ---------------------------------------------------------------------------
 const LIVE_REL = path.join('docs', 'factory', '.factory-live.json');
 const LOCK_REL = path.join('docs', 'factory', '.factory.lock');
+const CONTROL_REL = path.join('docs', 'factory', '.factory-control.json');
 const STATE_REL = path.join('docs', 'factory', '.factory-state.json');
 const ARCHIVE_REL = path.join('docs', 'factory', 'archive');
 const AUDIT_REPORT_REL = path.join('docs', 'factory', 'audit-report.md');
 const HEARTBEAT_MS = 10000;
+const CONTROL_POLL_MS = 500;
 const LIVE_MAX_ACTIVITY = 40;
 let LIVE = null;
 let LIVE_LAST_FLUSH = 0;
+let BUILD_WAS_CUT = false;
 
 function phaseNode(phase) {
   if (['spec-plan', 'spec', 'plan', 'discover'].includes(phase)) return 'spec';
@@ -391,6 +397,8 @@ function ensureLiveExcluded() {
       'docs/factory/.factory-live.json.tmp',
       'docs/factory/.factory.lock',
       'docs/factory/.factory-state.json',
+      'docs/factory/.factory-control.json',
+      'docs/factory/.factory-control.json.tmp',
       'docs/factory/archive/',
       'docs/factory/audit-report.md',
     ].filter((e) => !known.has(e));
@@ -418,6 +426,7 @@ function beginRun(mode) {
   process.on('exit', (c) => {
     core.killAll();
     liveEnd(typeof c === 'number' ? c : 0);
+    fs.rmSync(CONTROL_REL, { force: true });
     core.releaseLock(LOCK_REL, runId);
   });
   // SIGHUP es lo que llega al cerrar la pestaña del terminal
@@ -425,11 +434,60 @@ function beginRun(mode) {
     process.on(sig, () => process.exit(code));
   }
   liveBegin(mode, runId);
+  setInterval(readControl, CONTROL_POLL_MS).unref();
   setInterval(() => {
     core.touchLock(LOCK_REL);
     LIVE.heartbeatAt = new Date().toISOString();
     liveWrite();
   }, HEARTBEAT_MS).unref();
+}
+
+// Órdenes de `factory pause|resume|stop`. Llevan el runId para que una orden antigua no
+// afecte a otra ejecución.
+function readControl() {
+  let order;
+  try {
+    order = JSON.parse(fs.readFileSync(CONTROL_REL, 'utf8'));
+  } catch {
+    return;
+  }
+  if (order.runId !== LIVE.runId) return;
+  if (order.action === 'stop') {
+    console.error('\n[Factory] Detenida a petición tuya.');
+    process.exit(130);
+  }
+  const pause = order.action === 'pause';
+  if (pause === LIVE.pauseRequested) return;
+  LIVE.pauseRequested = pause;
+  liveActivity('phase', pause ? 'Pausa solicitada: se parará al terminar este paso' : 'Pausa cancelada', true);
+}
+
+// Punto seguro entre pasos. Pausar es terminar el proceso: así no retiene la carpeta y se
+// puede continuar otro día.
+function pausePoint() {
+  readControl();
+  if (LIVE.pauseRequested) throw new PhaseError('Autopilot en pausa. Para continuar: factory resume', core.EXIT_PAUSED);
+}
+
+async function cmdControl(action) {
+  const owner = core.lockOwner(LOCK_REL);
+  if (!owner) throw new PhaseError('No hay ninguna ejecución en marcha en esta carpeta.');
+  if (action === 'pause' && owner.mode !== 'autopilot') {
+    throw new PhaseError(`Solo se puede pausar un autopilot. '${owner.mode}' es un único paso: usa factory stop.`);
+  }
+  fs.writeFileSync(`${CONTROL_REL}.tmp`, JSON.stringify({ runId: owner.runId, action }), 'utf8');
+  fs.renameSync(`${CONTROL_REL}.tmp`, CONTROL_REL);
+  if (action === 'pause') console.log('[Factory] Se pausará al terminar el paso actual.');
+  if (action === 'resume') console.log('[Factory] Sigue en marcha, sin pausa.');
+  if (action !== 'stop') return;
+  for (let i = 0; i < 75; i += 1) {
+    await new Promise((r) => setTimeout(r, 200));
+    if (core.lockOwner(LOCK_REL)?.runId !== owner.runId) {
+      console.log('[Factory] Detenida. Los cambios hechos hasta ahora siguen en la carpeta.');
+      return;
+    }
+  }
+  throw new PhaseError(`La ejecución (PID ${owner.pid}) no ha respondido en 15 s. Cierra su pestaña.`);
 }
 
 function liveBegin(mode, runId) {
@@ -439,6 +497,8 @@ function liveBegin(mode, runId) {
   } catch {
     prevNodes = {};
   }
+  // 'running' en el estado anterior: aquel proceso murió sin poder cerrarlo
+  BUILD_WAS_CUT = ['running', 'stopped'].includes(prevNodes.build?.status);
   // A new Spec+Plan / Autopilot from scratch resets the whole pipeline.
   if (mode === 'spec-plan' || mode === 'spec' || mode === 'discover') prevNodes = {};
   for (const k of Object.keys(prevNodes)) {
@@ -456,6 +516,7 @@ function liveBegin(mode, runId) {
     current: null,
     nodes: prevNodes,
     activity: [],
+    pauseRequested: false,
     blocker: null,
     summary: '',
     exitCode: null,
@@ -548,9 +609,13 @@ function liveEnd(code) {
     LIVE.status = 'done';
     LIVE.blocker = null;
   } else if (code === core.EXIT_BLOCKED) LIVE.status = 'blocked';
+  else if (code === core.EXIT_PAUSED) LIVE.status = 'paused';
+  else if ([129, 130, 143].includes(code)) LIVE.status = 'stopped';
   else LIVE.status = 'failed';
+  const byUser = LIVE.status === 'paused' || LIVE.status === 'stopped';
+  if (byUser) LIVE.blocker = null;
 
-  const nodeFinal = LIVE.status === 'done' ? 'done' : LIVE.status === 'blocked' ? 'blocked' : 'failed';
+  const nodeFinal = LIVE.status;
   for (const k of Object.keys(LIVE.nodes)) {
     if (LIVE.nodes[k] && LIVE.nodes[k].status === 'running') LIVE.nodes[k].status = nodeFinal;
   }
@@ -559,8 +624,12 @@ function liveEnd(code) {
       ? 'Factoría terminada'
       : LIVE.status === 'blocked'
       ? `Factoría bloqueada: ${(LIVE.blocker && LIVE.blocker.reason) || 'requiere tu acción'}`
+      : LIVE.status === 'paused'
+      ? 'Factoría en pausa'
+      : LIVE.status === 'stopped'
+      ? 'Factoría detenida a petición tuya'
       : `Factoría detenida (código ${code})`;
-  liveActivity(LIVE.status === 'done' ? 'ok' : 'error', msg, true);
+  liveActivity(LIVE.status === 'done' ? 'ok' : byUser ? 'phase' : 'error', msg, true);
   liveFlush(true);
 }
 
@@ -1373,7 +1442,7 @@ async function runVerifyGate() {
   liveNodeEnd('verify', 'deterministic', code === 0, verifySec, null);
   if (!failed) {
     console.log(`[Verify Gate] OK (${steps.map((x) => x.label).join(' + ')})`);
-    return { ok: true, skipped: false, output };
+    return { ok: true, skipped: false, label: steps.map((x) => x.label).join(' + '), output: output.trim() };
   }
   output = output.trim();
   console.error(`[Verify Gate] FALLO con código ${code} (${failed.label})`);
@@ -1497,6 +1566,10 @@ function readState() {
   }
 }
 
+function updateState(changes) {
+  fs.writeFileSync(STATE_REL, JSON.stringify({ ...readState(), ...changes }, null, 2), 'utf8');
+}
+
 function hasRealPlan() {
   return getPlanCounts().total > 0;
 }
@@ -1562,10 +1635,12 @@ async function runBuildLoop(agent, userNote) {
   for (let run = 1; ; run += 1) {
     const plan = getPlanCounts();
     if (!plan.pending) return 0;
+    pausePoint();
     if (run > maxRuns) return escalate('build', `El plan no termina: quedan ${plan.pending} tareas tras ${maxRuns} intentos.`);
     console.log(`\n=== [Autopilot · Build ${plan.done + 1}/${plan.total}] ${plan.nextTask} (${agent}) ===`);
     const notes = [
       userNote,
+      run === 1 && BUILD_WAS_CUT && 'La ejecución anterior se cortó a mitad de una tarea: puede haber cambios parciales en el código. Revísalos con git diff y complétalos.',
       stalled && `El intento anterior no completó esta tarea: ${stalled} Averigua por qué y termínala. Si no puedes, responde con una línea "BLOQUEADO: <motivo>".`,
     ].filter(Boolean);
     let problem;
@@ -1631,6 +1706,7 @@ async function cmdAutopilot(args) {
     }
     fs.writeFileSync(STATE_REL, JSON.stringify({ issue: note, baseSha, startedAt: new Date().toISOString() }, null, 2), 'utf8');
     if (LIVE) LIVE.nodes = {};
+    BUILD_WAS_CUT = false;
     note = '';
   }
 
@@ -1652,7 +1728,11 @@ async function cmdAutopilot(args) {
   const unanswered = openQuestions();
   if (unanswered) return escalate('spec-plan', 'La spec necesita una decisión tuya antes de programar.', unanswered);
 
+  // Lo que quedó a medias al pausar, detener o fallar: una nota tuya o una corrección
+  note = [readState().pending, note].filter(Boolean).join('\n\n');
+
   if (!hasRealPlan()) {
+    pausePoint();
     console.log(`\n=== [Autopilot · Plan Atómico] (${planAgent}) ===`);
     const code = await runPhaseWithRetry('plan', planAgent, () =>
       planAgent === 'gemini'
@@ -1665,12 +1745,18 @@ async function cmdAutopilot(args) {
 
   // 2. Build, o corrección directa si el plan ya estaba hecho y la persona pide algo
   const fix = async (problem) => {
+    updateState({ pending: problem });
+    pausePoint();
     const code = await runPhaseWithRetry('build-fix', buildAgent, () => runFix(buildAgent, problem));
-    return code === 0 ? 0 : escalate('build', LAST_BLOCKER.reason, LAST_BLOCKER.detail);
+    if (code !== 0) return escalate('build', LAST_BLOCKER.reason, LAST_BLOCKER.detail);
+    updateState({ pending: '' });
+    return 0;
   };
   if (getPlanCounts().pending) {
+    updateState({ pending: note });
     const code = await runBuildLoop(buildAgent, note);
     if (code !== 0) return code;
+    updateState({ pending: '' });
   } else if (note) {
     const code = await fix(note);
     if (code !== 0) return code;
@@ -1681,13 +1767,15 @@ async function cmdAutopilot(args) {
   for (;;) {
     let gate = 'verify';
     let problem = '';
+    pausePoint();
     const verify = await runVerifyGate();
     if (!verify.ok) {
       problem = `Falló ${verify.label}:\n\n${verify.output}`;
     } else {
       gate = 'audit';
+      pausePoint();
       console.log(`\n=== [Autopilot · Audit independiente] (${auditAgent}, solo lectura) ===`);
-      const code = await runPhaseWithRetry('audit', auditAgent, () => cmdAudit(['--agent', auditAgent]));
+      const code = await runPhaseWithRetry('audit', auditAgent, () => cmdAudit(['--agent', auditAgent], verify));
       if (!AUDIT_HAD_CHANGES) return escalate('audit', 'El plan figura como completado, pero no hay cambios de código que auditar.');
       if (code === 0) break;
       if (!LAST_AGENT_TEXT.trim()) return escalate('audit', LAST_BLOCKER.reason);
@@ -1798,7 +1886,16 @@ function runGitCapture(gitArgs, allowExit1 = false) {
   }
 }
 
-async function cmdAudit(args) {
+// El auditor es de solo lectura y no puede ejecutar los tests: recibe el resultado de Verify.
+function verifyEvidence(verify) {
+  if (!verify) return '';
+  const text = verify.skipped
+    ? 'Este repositorio no tiene build ni tests detectables: no se ha ejecutado ninguno.'
+    : `La factoría acaba de ejecutar ${verify.label} sobre este mismo código y ha terminado con código 0. Final de la salida:\n\n\`\`\`\n${verify.output.slice(-1500)}\n\`\`\``;
+  return `\n\n---\n\n## Resultado de Verify\n${text}\n`;
+}
+
+async function cmdAudit(args, verify = null) {
   AUDIT_HAD_CHANGES = true;
   const { agent, notes } = parsePhaseFlags(args, getConfiguredAgent('audit', 'opus'));
   try {
@@ -1877,7 +1974,7 @@ async function cmdAudit(args) {
 
   const specContent = fs.readFileSync('docs/factory/spec.md', 'utf8');
   const notesBlock = notes ? `\n\n---\n\n## Notas del Usuario\n${notes}\n` : '';
-  const diffPayload = `## docs/factory/spec.md\n\`\`\`markdown\n${specContent}\n\`\`\`\n\n---\n\n## Git Diff Completo\n\`\`\`diff\n${fullDiff}\n\`\`\`${notesBlock}\n`;
+  const diffPayload = `## docs/factory/spec.md\n\`\`\`markdown\n${specContent}\n\`\`\`\n\n---\n\n## Git Diff Completo\n\`\`\`diff\n${fullDiff}\n\`\`\`${verifyEvidence(verify)}${notesBlock}\n`;
 
   if (agent === 'gemini') {
     const instructions = requirePrompt('audit-gemini.md');
@@ -2143,8 +2240,12 @@ async function main() {
     return;
   }
 
-  const subcmd = argv[idx];
-  const rest = argv.slice(idx + 1);
+  let subcmd = argv[idx];
+  let rest = argv.slice(idx + 1);
+  if (subcmd === 'resume' && !core.lockOwner(LOCK_REL)) {
+    subcmd = 'autopilot';
+    rest = ['--resume', ...rest];
+  }
 
   const LIVE_PHASES = ['discover', 'spec', 'spec-plan', 'plan', 'test-gen', 'build', 'build-pro', 'verify', 'qa', 'audit', 'autopilot'];
   if (LIVE_PHASES.includes(subcmd)) {
@@ -2272,6 +2373,11 @@ async function main() {
     }
     case 'autopilot':
       process.exitCode = await cmdAutopilot(rest);
+      break;
+    case 'pause':
+    case 'resume':
+    case 'stop':
+      await cmdControl(subcmd);
       break;
     case 'preset':
       cmdPreset(rest);

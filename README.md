@@ -118,6 +118,7 @@ factory autopilot --resume "Usa euros, no dólares"        # responde a un bloqu
 
 Encadena Spec + Plan → Build (un agente por tarea) → Verify → Audit. Si Verify o Audit encuentran problemas, los corrige y vuelve a comprobarlo (`--max-rounds`, 2 por defecto). Se detiene y te avisa solo si la spec necesita una decisión, una tarea se atasca dos veces o se agotan las correcciones. **Nunca hace push ni merge.**
 
+- `factory pause` para al terminar el paso actual, `factory stop` corta ya y `factory resume ["nota"]` continúa. En el panel de Herdr son los botones **Pausar**, **Detener** y **Continuar**.
 - Al empezar una issue nueva, la spec y el plan anteriores se guardan en `docs/factory/archive/`.
 - Solo puede haber una ejecución por carpeta. Para trabajar en paralelo, usa `factory worktree add <nombre>`.
 - El último dictamen queda en `docs/factory/audit-report.md`.
@@ -140,6 +141,8 @@ Encadena Spec + Plan → Build (un agente por tarea) → Verify → Audit. Si Ve
 | 1 | Error |
 | 2 | Bloqueada: necesita tu respuesta |
 | 3 | Ya hay otra ejecución en la carpeta |
+| 4 | En pausa |
+| 130 | Detenida por ti |
 | 124 | Un agente superó el límite de tiempo |
 
 ---

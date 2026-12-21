@@ -45,6 +45,10 @@ function run(cmd, args) {
   } else if (code === 2) {
     console.error(`\n=== ⚠️  [Factory] '${phaseLabel}' BLOQUEADA — Requiere tu acción / feedback. ===`);
     console.error(`Revisa el motivo arriba o usa los botones de Reintentar / Responder en el panel [Factory].\n`);
+  } else if (code === 4) {
+    console.log(`\n=== [Factory] '${phaseLabel}' en pausa. Pulsa Continuar en el panel [Factory] o ejecuta: factory resume ===\n`);
+  } else if (code === 130) {
+    console.log(`\n=== [Factory] '${phaseLabel}' detenida. Los cambios hechos siguen en la carpeta. ===\n`);
   } else if (code === 3) {
     console.error(`\n=== [Factory] '${phaseLabel}' no se ha iniciado: ya hay otra ejecución en esta carpeta. ===\n`);
   } else {
